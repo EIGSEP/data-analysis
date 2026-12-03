@@ -38,6 +38,12 @@ derived/beam/empirical_raster_v0008-v0011:
    KIND=VALUE fixes a basis's weight instead (all three are still fitted and
    scored); v0017 fixes DPSS at 1e-2, because the rule's 1e-3 left the
    64-75 MHz exported beam several times HFSS's peak in unsampled directions.
+   The DPSS delay half-width is the smallest that reproduces HFSS to 1 %;
+   --dpss-halfwidth-ns fixes it instead. v0019 uses 15 ns (10 modes; the rule
+   gives 12.5 ns, 8 modes): over the 64 teeth, held out, 10 modes predict
+   better than 8 (fractional rms -0.0023 +- 0.0007 on validation stripes,
+   -0.0018 +- 0.0005 on test stripes); 12 modes add 2.7 / 2.3 sigma, short of
+   the 3 sigma the penalty rule asks, and predict worse on held-out teeth.
 
 --concentration-min legacy uses the floor(2NW)+1 DPSS background of
 v0009-v0011. The default (1e-6) represents smooth backgrounds correctly. The
@@ -84,6 +90,7 @@ BACKGROUND_LIMITS_MHZ = (40.0, 249.5)
 PENALTIES = (1e-2, 1e-3, 1e-4)
 PENALTY_TOL = 0.01              # strongest converged penalty within 1% of the best validation
 FIXED_PENALTY = {}                # --penalty KIND=VALUE overrides the rule for that basis
+DPSS_HALFWIDTH_NS = None          # --dpss-halfwidth-ns fixes the DPSS delay half-width (else the 1 % rule)
 log = logging.getLogger('fit_beam')
 
 
@@ -358,10 +365,13 @@ def main(output, teeth_path, flags, bases, maxiter, concentration_min):
             description = dict(kind='pca', modes=basis.nmodes,
                                construction='uncentered complex SVD; left singular vectors across frequency')
         else:
-            basis = bm.DPSSSpectralBasis.from_fields(native_f, native_fields, freqs)
+            fixed = {} if DPSS_HALFWIDTH_NS is None else dict(delays_ns=(DPSS_HALFWIDTH_NS,))
+            basis = bm.DPSSSpectralBasis.from_fields(native_f, native_fields, freqs, **fixed)
             basis.save(directory / 'spectral_basis.npz')
             description = dict(kind='dpss', modes=basis.nmodes, delay_half_width_ns=basis.delay_halfwidth_ns,
-                               grid_limits_mhz=[float(basis.grid[0]), float(basis.grid[-1])])
+                               grid_limits_mhz=[float(basis.grid[0]), float(basis.grid[-1])],
+                               halfwidth_rule='smallest reaching 1 %' if DPSS_HALFWIDTH_NS is None
+                               else 'fixed by --dpss-halfwidth-ns')
         pd.DataFrame(basis.records or []).to_csv(directory / 'basis_selection.csv', index=False)
         c0 = bm.initial_coefficients(basis, sh)
         fit = bm.JointBeamFit(data, model, params, lmax, basis, c0)
@@ -509,12 +519,15 @@ if __name__ == '__main__':
                         help="DPSS background mode cutoff; 'legacy' for the floor(2NW)+1 modes of v0009-v0011")
     parser.add_argument('--penalty', action='append', default=[], metavar='KIND=VALUE',
                         help='fix a basis\'s prior weight (one of %s) instead of the selection rule' % (PENALTIES,))
+    parser.add_argument('--dpss-halfwidth-ns', type=float, default=None,
+                        help='DPSS delay half-width (ns); default: the smallest that reproduces HFSS to 1 %%')
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(name)s %(message)s')
     cmin = None if args.concentration_min == 'legacy' else float(args.concentration_min)
     RELEASE = CAMPAIGN / f'imgs/fits/{args.release}_marjum_geometry/shared.json'
     POSITIONS, GEOMETRY, TILT = args.positions, args.geometry, args.tilt
     POINT_TABLE = CAMPAIGN / args.pointing
+    DPSS_HALFWIDTH_NS = args.dpss_halfwidth_ns
     for item in args.penalty:
         kind, value = item.split('=')
         assert kind in ('dpss', 'pca') and float(value) in PENALTIES, item
