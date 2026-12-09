@@ -94,6 +94,7 @@ BACKGROUND_LIMITS_MHZ = (40.0, 249.5)
 PENALTIES = (1e-2, 1e-3, 1e-4)
 PENALTY_TOL = 0.01              # strongest converged penalty within 1% of the best validation
 FIXED_PENALTY = {}                # --penalty KIND=VALUE overrides the rule for that basis
+SOLVER_TOL = {}                   # --gtol / --ftol override L-BFGS-B's stopping tolerances (else its defaults)
 DPSS_HALFWIDTH_NS = None          # --dpss-halfwidth-ns fixes the DPSS delay half-width (else the 1 % rule)
 log = logging.getLogger('fit_beam')
 
@@ -396,7 +397,7 @@ def main(output, teeth_path, flags, bases, maxiter, concentration_min):
         fit = bm.JointBeamFit(data, model, params, lmax, basis, c0)
         trials = []
         for penalty in PENALTIES:
-            coeff, gain, prediction, info = fit.fit(train, penalty, maxiter=maxiter)
+            coeff, gain, prediction, info = fit.fit(train, penalty, maxiter=maxiter, **SOLVER_TOL)
             records = bm.score(data, prediction, f'{kind}_lambda_{penalty:g}')
             validation = float(np.median([r['fractional_rms'] for r in records
                                           if r['split'] == 'validation' and r['used_for_beam_fit']]))
@@ -421,7 +422,8 @@ def main(output, teeth_path, flags, bases, maxiter, concentration_min):
             rule = 'fixed by --penalty'
         all_metrics.extend(bm.score(data, heldout, kind + '_heldout'))
         final_coeff, final_gain, final_prediction, final_info = fit.fit(
-            np.ones(len(data.t), bool), selected['penalty'], initial=coeff, initial_gain=gain, maxiter=maxiter)
+            np.ones(len(data.t), bool), selected['penalty'], initial=coeff, initial_gain=gain, maxiter=maxiter,
+            **SOLVER_TOL)
         final_info.update(basis=kind, stage='all_sample_refit')
         optimizations.append(final_info)
         all_metrics.extend(bm.score(data, final_prediction, kind + '_refit'))
@@ -498,6 +500,7 @@ def main(output, teeth_path, flags, bases, maxiter, concentration_min):
                    samples_not_covered=flag_prov['n_samples_not_covered']),
         spectral_bases=descriptions, lmax=lmax, band_mhz=list(band), raster_utc=list(RASTER),
         split='12 deg stripes of pointing-table azimuth (tx_fit.stripe_split)', maxiter=maxiter,
+        solver_tolerances=dict(gtol=SOLVER_TOL.get('gtol'), ftol=SOLVER_TOL.get('ftol')),
         n_glitches=raw['n_glitches'],
         height_era=dict(kept=HEIGHT_ERA, n_rows_dropped=raw['n_off_height'],
                         source=workspace_path(CAMPAIGN / 'curation/mode_table.jsonl')),
@@ -536,6 +539,10 @@ if __name__ == '__main__':
                         help="raster flags npz, or 'none' (the fit a flags product is built on)")
     parser.add_argument('--bases', nargs='+', choices=['dpss', 'pca'], default=['dpss', 'pca'])
     parser.add_argument('--maxiter', type=int, default=3000)
+    parser.add_argument('--gtol', type=float, default=None,
+                        help="L-BFGS-B gradient tolerance (default: eigsep_data's 1e-6)")
+    parser.add_argument('--ftol', type=float, default=None,
+                        help="L-BFGS-B relative objective tolerance (default: eigsep_data's 1e-9)")
     parser.add_argument('--concentration-min', default='1e-6',
                         help="DPSS background mode cutoff; 'legacy' for the floor(2NW)+1 modes of v0009-v0011")
     parser.add_argument('--penalty', action='append', default=[], metavar='KIND=VALUE',
@@ -549,6 +556,7 @@ if __name__ == '__main__':
     POSITIONS, GEOMETRY, TILT = args.positions, args.geometry, args.tilt
     POINT_TABLE = CAMPAIGN / args.pointing
     DPSS_HALFWIDTH_NS = args.dpss_halfwidth_ns
+    SOLVER_TOL.update({k: v for k, v in (('gtol', args.gtol), ('ftol', args.ftol)) if v is not None})
     for item in args.penalty:
         kind, value = item.split('=')
         assert kind in ('dpss', 'pca') and float(value) in PENALTIES, item

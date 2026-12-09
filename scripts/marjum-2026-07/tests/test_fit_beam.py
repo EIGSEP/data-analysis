@@ -38,3 +38,18 @@ def test_hold_tilt(fit_beam):
                            'per-sample-imu')
     with pytest.raises(AssertionError):
         fit_beam.hold_tilt(model, raw, None, 'fixed-imu')
+
+
+def test_solver_tolerances_default_to_unset(fit_beam):
+    assert fit_beam.SOLVER_TOL == {}          # fit() then uses its defaults
+
+
+def test_gtol_ftol_options_are_parsed():
+    import subprocess
+    import sys
+
+    out = subprocess.run(
+        [sys.executable, os.path.join(HERE, 'fit_beam.py'), '--help'],
+        capture_output=True, text=True, check=True,
+        env={**os.environ, 'EIGSEP_CAMPAIGN_ROOT': HERE}).stdout
+    assert '--gtol' in out and '--ftol' in out
