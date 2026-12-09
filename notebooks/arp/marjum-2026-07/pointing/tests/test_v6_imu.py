@@ -47,6 +47,7 @@ D = np.diag([-1.0, 1.0, -1.0])
 # to zero), so it would enter the tilt directly; it is left out here.
 BIAS_INPLANE = np.array([0.0, 0.035, -0.027])
 TAUS = (0.0, 2.0, -2.0, 6.0, -6.0)
+LAG = 0.05   # s: the fused output's delay in the synthetic raster
 
 
 def _rot_y(a):
@@ -179,20 +180,32 @@ def _ts(text):
         tzinfo=dt.timezone.utc).timestamp()
 
 
-def _write_file(data_dir, t0, raw, el_fw, cal):
+def fused_angles(el_deg, tau_deg, yaw=33.0):
+    """A perfect fused output (yaw, pitch, roll), (n, 3): the angles whose
+    R = Rz(-yaw) Rx(pitch) Ry(roll) has the true up direction as its third
+    row in the sensor frame (fuse.fused_gravity)."""
+    f = up_in_box(el_deg, tau_deg) @ TO_SENSOR.T
+    return np.column_stack([np.full(len(f), yaw),
+                            np.degrees(np.arcsin(np.clip(f[:, 1], -1, 1))),
+                            np.degrees(np.arctan2(-f[:, 0], f[:, 2]))])
+
+
+def _write_file(data_dir, t0, raw, el_fw, cal, fused=None):
     """One correlator file holding imu_el records only."""
     n = len(raw)
     times = t0 + CADENCE * np.arange(n)
     close = dt.datetime.fromtimestamp(times[-1] + 1.0, dt.timezone.utc)
     name = close.strftime("corr_%Y%m%d_%H%M%SZ.h5")
+    if fused is None:
+        fused = np.zeros((n, 3))
     recs = []
-    for a, e in zip(raw, el_fw):
+    for a, e, ypr in zip(raw, el_fw, fused):
         if not np.isfinite(a).all():
             recs.append({"status": "error", "accel_x": None,
                          "accel_y": None, "accel_z": None, "el_deg": None})
             continue
-        recs.append({"status": "update", "yaw": 0.0, "pitch": 0.0,
-                     "roll": 0.0, "accel_x": a[0], "accel_y": a[1],
+        recs.append({"status": "update", "yaw": ypr[0], "pitch": ypr[1],
+                     "roll": ypr[2], "accel_x": a[0], "accel_y": a[1],
                      "accel_z": a[2], "el_deg": float(e)})
     with h5py.File(os.path.join(data_dir, name), "w") as f:
         f["header/times"] = times
@@ -211,7 +224,7 @@ def table(tmp_path_factory, calibration):
     cal_hdr = {"imu_el": calibration, "metadata": {"n_stops": 12}}
     blocks, truth = [], {}
 
-    def add(era, t0, el, tau, header=cal_hdr, scale=None, drop=()):
+    def add(era, t0, el, tau, header=cal_hdr, scale=None, drop=(), lag=0.0):
         raw = reading(el, tau)
         if scale is not None:
             i, k = scale
@@ -219,15 +232,21 @@ def table(tmp_path_factory, calibration):
         fw = firmware_el(raw, calibration)
         for i in drop:
             raw[i] = np.nan
-        name, times = _write_file(str(data_dir), _ts(t0), raw, fw, header)
+        # the fused output reports the attitude lag seconds late
+        el = np.asarray(el, float)
+        fused = fused_angles(el - lag * np.gradient(el, CADENCE), tau)
+        name, times = _write_file(str(data_dir), _ts(t0), raw, fw, header,
+                                  fused)
         blocks.append((era, name, times))
         truth[name] = dict(tau=tau, el=np.asarray(el, float), fw=fw)
         return name
 
-    # the raster: three full-circle sweeps inside fuse.RASTER_UTC
+    # the raster: three full-circle sweeps inside fuse.RASTER_UTC, up, down
+    # and up, with the fused output lagging by LAG
     for k, t0 in enumerate(("2026-07-17 20:30:00", "2026-07-17 20:40:00",
                             "2026-07-17 20:50:00")):
-        add("~91m", t0, np.linspace(-170, 170, 400) + k, 5.9)
+        add("~91m", t0, np.linspace(-170, 170, 400)[::(-1) ** k] + k, 5.9,
+            lag=LAG)
     # elevation sweeps at the test tilts, some files without the header
     # calibration (as 1514 Marjum files are)
     for k, tau in enumerate(TAUS):
@@ -247,7 +266,8 @@ def table(tmp_path_factory, calibration):
     raw3 = reading(el3.ravel(), 2.1).reshape(-1, 3, 3)
     fw3 = firmware_el(raw3.reshape(-1, 3), calibration).reshape(-1, 3)
     name, times = _write_file(str(data_dir), _ts("2026-07-18 01:30:00"),
-                              raw3.mean(axis=1), fw3.mean(axis=1), cal_hdr)
+                              raw3.mean(axis=1), fw3.mean(axis=1), cal_hdr,
+                              fused_angles(centre, 2.1))
     blocks.append(("~91m-reraise", name, times))
     truth[name] = dict(tau=2.1, el=fuse.wrap180(centre),
                        fw=fw3.mean(axis=1),
@@ -346,3 +366,41 @@ def test_table_undefined_tilt_flag(table):
     bit = (tab["flags"] & fuse.FLAG_EL_UNDEFINED_TILT) != 0
     assert np.array_equal(bit, _rows(tab, name))
     assert info["n_el_undefined_tilt"] == _rows(tab, name).sum() == 60
+
+
+# -- v7: el_fused_deg, el_offset_deg, FUSED_WRAP_STRADDLE --------------------
+
+def _raster(tab):
+    r0, r1 = (_ts(x) for x in fuse.RASTER_UTC)
+    return (tab["t_utc_s"] >= r0) & (tab["t_utc_s"] <= r1)
+
+
+def test_table_el_fused_matches_el_without_lag(table):
+    tab, _, _ = table
+    m = ~_raster(tab) & np.isfinite(tab["el_fused_deg"])
+    assert m.sum() > 2000
+    assert np.abs(fuse.wrap180(tab["el_fused_deg"][m]
+                               - tab["el_deg"][m])).max() < 1e-6
+
+
+def test_table_el_offset_is_the_lag_on_the_raster(table):
+    tab, info, _ = table
+    ras = _raster(tab)
+    off = info["el_fused"]["el_offset"]
+    assert off["n_rows"] == ras.sum() == 1200
+    assert abs(off["k_s"] / -LAG - 1) < 1e-4
+    assert np.all(np.isfinite(tab["el_offset_deg"][ras]))
+    assert np.all(np.isnan(tab["el_offset_deg"][~ras]))
+    # away from the files' ends the offset is the lag term, -LAG * rate
+    rate = 340.0 / 399 / CADENCE
+    for k, name in enumerate(sorted(set(tab["file"][ras]))):
+        m = np.flatnonzero(_rows(tab, name))[3:-3]
+        expect = -LAG * rate * (-1) ** k
+        assert np.abs(tab["el_offset_deg"][m] - expect).max() < 2e-4
+
+
+def test_table_no_straddle_on_consistent_angles(table):
+    tab, info, _ = table
+    assert not np.any(tab["flags"] & fuse.FLAG_FUSED_WRAP_STRADDLE)
+    ws = info["el_fused"]["fused_wrap_straddle"]
+    assert ws["n_roll"] == ws["n_yaw"] == 0

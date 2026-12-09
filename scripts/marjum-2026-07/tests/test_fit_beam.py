@@ -53,3 +53,37 @@ def test_gtol_ftol_options_are_parsed():
         capture_output=True, text=True, check=True,
         env={**os.environ, 'EIGSEP_CAMPAIGN_ROOT': HERE}).stdout
     assert '--gtol' in out and '--ftol' in out
+
+
+def test_elevation_option_is_parsed():
+    import subprocess
+    import sys
+
+    out = subprocess.run(
+        [sys.executable, os.path.join(HERE, 'fit_beam.py'), '--help'],
+        capture_output=True, text=True, check=True,
+        env={**os.environ, 'EIGSEP_CAMPAIGN_ROOT': HERE}).stdout
+    assert '--elevation {accelerometer,corrected}' in out
+
+
+def test_hold_elevation(fit_beam):
+    import eigsep_data.beam_mapping as bm
+
+    model = bm.TxGeometryModel(142.164, [0, 0, 91.0], [7, 3, 0])
+    prov = {'el_fused_v7': {'el_offset': {'k_s': -0.04, 'k_sigma_s': 0.002}}}
+    raw = dict(el_offset=np.array([-0.2, 0.1, 0.3]), point_prov=prov)
+    held, info = fit_beam.hold_elevation(model, raw, 'accelerometer')
+    assert held is model and info['mode'] == 'accelerometer'
+    held, info = fit_beam.hold_elevation(model, raw, 'corrected')
+    np.testing.assert_array_equal(held.el_offset_deg, raw['el_offset'])
+    assert info['n_samples'] == 3 and info['table_k_s'] == -0.04
+    az, el = np.array([10.0, 50.0, 200.0]), np.array([-30.0, 0.0, 60.0])
+    np.testing.assert_allclose(held.rotations(az, el, np.zeros(6)),
+                               model.rotations(az, el + raw['el_offset'],
+                                               np.zeros(6)), atol=1e-15)
+    with pytest.raises(AssertionError):
+        fit_beam.hold_elevation(model, dict(raw, el_offset=None), 'corrected')
+    with pytest.raises(AssertionError):
+        fit_beam.hold_elevation(
+            model, dict(raw, el_offset=np.array([0.1, np.nan, 0.2])),
+            'corrected')
