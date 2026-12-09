@@ -35,7 +35,11 @@ derived/beam/empirical_raster_v0008-v0011:
    every row instead of its mean: the box rocks during the raster (v6 tilt_deg
    0.9 deg rms about its mean over the raster, down to 0.1 deg). The other corrections are fitted
    as with fixed-imu; params[5] is then 0 and diagnostics.npz holds the per-sample
-   tilt (axle_tilt_deg).
+   tilt (axle_tilt_deg). --elevation corrected adds the pointing table's
+   el_offset_deg (v7: the IMU's fused output's lag term and sample-to-sample
+   remainder about the accelerometer el on the raster) to el_deg in every fit after
+   the coarse scan; every fitted row must have one, and diagnostics.npz holds it
+   (el_offset_deg). The default, accelerometer, fits el_deg as before.
 4. Beams: ell_max and a spectral basis (PCA or DPSS) from the normalized HFSS
    fields; JointBeamFit at prior weights 1e-2, 1e-3, 1e-4, chosen on the
    validation stripes, then refitted on all samples and exported. --penalty
@@ -96,6 +100,7 @@ PENALTY_TOL = 0.01              # strongest converged penalty within 1% of the b
 FIXED_PENALTY = {}                # --penalty KIND=VALUE overrides the rule for that basis
 SOLVER_TOL = {}                   # --gtol / --ftol override L-BFGS-B's stopping tolerances (else its defaults)
 DPSS_HALFWIDTH_NS = None          # --dpss-halfwidth-ns fixes the DPSS delay half-width (else the 1 % rule)
+ELEVATION = 'accelerometer'       # --elevation: 'accelerometer' (el_deg) or 'corrected' (el_deg + el_offset_deg, v7)
 log = logging.getLogger('fit_beam')
 
 
@@ -173,10 +178,12 @@ def load_data(teeth, concentration_min):
     # the boresight (memos 002/003): az_deg = (-az_deg of v4) mod 360, everything else the same.
     # The mount rotation below is unchanged, so on v5 it is the left-handed model of v4's az.
     # v6 keeps v5's az_deg, recomputes el_deg on the +/-180 deg wrap rows, and adds the IMU's
-    # axle tilt (tilt_deg, tilt_sigma_deg). Fit on v5 or v6 only.
-    assert point_prov['version'][:2] in ('v5', 'v6'), point_prov['version']
+    # axle tilt (tilt_deg, tilt_sigma_deg). v7 adds el_fused_deg and the raster's el_offset_deg,
+    # everything else the same. Fit on v5, v6 or v7 only.
+    assert point_prov['version'][:2] in ('v5', 'v6', 'v7'), point_prov['version']
     columns = ['t_utc_s', 'az_deg', 'el_deg', 'quality', 'az_fused_deg']
-    columns += [c for c in ('tilt_deg', 'tilt_sigma_deg') if c in pq.read_schema(POINT_TABLE).names]
+    columns += [c for c in ('tilt_deg', 'tilt_sigma_deg', 'el_offset_deg')
+                if c in pq.read_schema(POINT_TABLE).names]
     pointing = pq.read_table(POINT_TABLE, columns=columns,
                              filters=[('t_utc_s', '>=', t0 - 60), ('t_utc_s', '<=', t1 + 60)]).to_pandas()
     meta = bundle.meta.reset_index(drop=True).assign(t=lambda x: x.time_best.astype(float))
@@ -202,6 +209,7 @@ def load_data(teeth, concentration_min):
     return dict(t=j.t.to_numpy(), az=j.az_deg.to_numpy(), el=j.el_deg.to_numpy(),
                 tilt=j.tilt_deg.to_numpy() if 'tilt_deg' in j else nan,
                 tilt_sigma=j.tilt_sigma_deg.to_numpy() if 'tilt_sigma_deg' in j else nan,
+                el_offset=j.el_offset_deg.to_numpy() if 'el_offset_deg' in j else None,
                 az_v1=j.az_fused_deg.to_numpy(), data=tooth - background, good=good, channels=channels,
                 files=sorted(set(j.file.astype(str))), n_glitches=int(glitch.sum()), point_prov=point_prov,
                 n_off_height=n_off_height)
@@ -260,6 +268,23 @@ def hold_tilt(model, raw, tau_imu, mode):
     tilt = np.asarray(raw['tilt'], float)
     assert np.all(np.isfinite(tilt)), '--tilt per-sample-imu needs tilt_deg on every row'
     return dataclasses.replace(model, axle_tilt_deg=tilt)
+
+
+def hold_elevation(model, raw, mode):
+    """The model with the elevation a --elevation mode uses, and its provenance:
+    the table's el_deg (accelerometer: the model unchanged), or el_deg plus the
+    table's el_offset_deg on every fitted row (corrected, pointing v7)."""
+    if mode == 'accelerometer':
+        return model, dict(mode=mode, column='el_deg')
+    assert raw['el_offset'] is not None, '--elevation corrected needs a pointing table with el_offset_deg (v7)'
+    offset = np.asarray(raw['el_offset'], float)
+    assert np.all(np.isfinite(offset)), '--elevation corrected: %d fitted rows have no el_offset_deg' % (
+        np.sum(~np.isfinite(offset)))
+    table = raw['point_prov'].get('el_fused_v7', {}).get('el_offset', {})
+    prov = dict(mode=mode, column='el_deg + el_offset_deg', n_samples=int(offset.size),
+                mean_deg=float(offset.mean()), rms_deg=float(np.sqrt(np.mean(offset ** 2))),
+                table_k_s=table.get('k_s'), table_k_sigma_s=table.get('k_sigma_s'))
+    return dataclasses.replace(model, el_offset_deg=offset), prov
 
 
 def tilt_jackknife(data, fields_teeth, model, name, free):
@@ -323,6 +348,7 @@ def main(output, teeth_path, flags, bases, maxiter, concentration_min):
     candidates = bm.TILT_CANDIDATES if GEOMETRY == 'tilt' else bm.tx_fit.GEOMETRY_CANDIDATES
     tau_imu = imu_tilt(raw, data)
     model = hold_tilt(model, raw, tau_imu, TILT)
+    model, elevation = hold_elevation(model, raw, ELEVATION)
     if TILT != 'fit':
         # The tilt held at the IMU's (its mean, or per row), every other correction fitted.
         candidates = tuple((name, free) for name, free in candidates if 5 not in free)
@@ -453,7 +479,8 @@ def main(output, teeth_path, flags, bases, maxiter, concentration_min):
             coeff=final_coeff, heldout_gain=gain, final_gain=final_gain, exported_gain=export_gain,
             params=params, spectral_at_teeth=basis.evaluate(freqs), spectral_at_hfss=basis.A,
             native_hfss_freqs=native_f,
-            **({'axle_tilt_deg': model.axle_tilt_deg} if np.ndim(model.axle_tilt_deg) else {}))
+            **({'axle_tilt_deg': model.axle_tilt_deg} if np.ndim(model.axle_tilt_deg) else {}),
+            **({} if model.el_offset_deg is None else {'el_offset_deg': model.el_offset_deg}))
         pd.DataFrame(all_metrics).to_csv(output / 'metrics.csv', index=False)
         (output / 'optimization.json').write_text(json.dumps(optimizations, indent=2) + '\n')
     optimizations.append(dict(stage='geometry_tilt', basis=None, **tilt))
@@ -480,12 +507,15 @@ def main(output, teeth_path, flags, bases, maxiter, concentration_min):
         pointing_table=dict(path=workspace_path(POINT_TABLE), sha256=digest(POINT_TABLE),
                             version=raw['point_prov']['version']),
         tilt=tilt,
+        elevation=elevation,
         pointing_rule='az_deg: commanded azimuth (motor counts plus one pot offset per anchor segment), '
-                      'left-handed about the boresight from pointing table v5; el_deg: IMU',
+                      'left-handed about the boresight from pointing table v5; el_deg: IMU'
+                      + ('' if ELEVATION == 'accelerometer' else ', plus el_offset_deg (v7)'),
         convention='highline',
-        rotation='v_ENU = Rz(psi) Ry(%s) Rx(el + el_zero_delta) Rz(az + az_offset + az_zero_delta) '
+        rotation='v_ENU = Rz(psi) Ry(%s) Rx(el + %sel_zero_delta) Rz(az + az_offset + az_zero_delta) '
                  'v_body, psi = %.3f deg (eigsep_data.beam_mapping.TxGeometryModel)'
-                 % ('tilt_deg + axle_tilt_delta' if TILT == 'per-sample-imu' else 'axle_tilt_delta', PSI_DEG),
+                 % ('tilt_deg + axle_tilt_delta' if TILT == 'per-sample-imu' else 'axle_tilt_delta',
+                    '' if ELEVATION == 'accelerometer' else 'el_offset + ', PSI_DEG),
         az_offset_deg=model.az_offset_deg, alpha0_deg=model.alpha0_deg,
         table_az_zero_from_highline_deg=model.az_offset_deg + geometry['az_zero_delta_deg'],
         geometry=geometry, geometry_model=best_geometry,
@@ -530,10 +560,13 @@ if __name__ == '__main__':
     parser.add_argument('--geometry', choices=['tilt', 'legacy'], default='tilt',
                         help='geometry candidates: axle tilt with the transmitter fixed, or the v0012-v0014 set')
     parser.add_argument('--pointing', default='curation/pointing_table.parquet',
-                        help='pointing table (v5 or v6): a path, or relative to the campaign')
+                        help='pointing table (v5, v6 or v7): a path, or relative to the campaign')
     parser.add_argument('--tilt', choices=['fixed-imu', 'per-sample-imu', 'fit'], default='fixed-imu',
                         help="axle tilt: held at the IMU's mean (v6 tilt_deg; the v0018 configuration), the IMU's "
                              "on every row, or fitted with the geometry candidates (the variant; needed on v5)")
+    parser.add_argument('--elevation', choices=['accelerometer', 'corrected'], default='accelerometer',
+                        help="elevation: the table's el_deg, or el_deg + el_offset_deg (pointing v7; the fused "
+                             "output's lag and sample-to-sample parts on the raster)")
     parser.add_argument('--teeth', default=str(CAMPAIGN / 'derived/beam/tooth_selection_v0002.json'))
     parser.add_argument('--flags', default=str(CAMPAIGN / 'derived/beam/raster_flags_v0002.npz'),
                         help="raster flags npz, or 'none' (the fit a flags product is built on)")
@@ -555,7 +588,7 @@ if __name__ == '__main__':
     RELEASE = CAMPAIGN / f'imgs/fits/{args.release}_marjum_geometry/shared.json'
     POSITIONS, GEOMETRY, TILT = args.positions, args.geometry, args.tilt
     POINT_TABLE = CAMPAIGN / args.pointing
-    DPSS_HALFWIDTH_NS = args.dpss_halfwidth_ns
+    DPSS_HALFWIDTH_NS, ELEVATION = args.dpss_halfwidth_ns, args.elevation
     SOLVER_TOL.update({k: v for k, v in (('gtol', args.gtol), ('ftol', args.ftol)) if v is not None})
     for item in args.penalty:
         kind, value = item.split('=')

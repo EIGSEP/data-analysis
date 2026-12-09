@@ -124,6 +124,24 @@ v6  adds ``tilt_deg``, the axle's tilt from horizontal per sample (the tau
     firmware el exists, not on the firmware mean, whose wrap glitches
     unwrapped to window spans of 360-1800 deg and set it on parks and
     commanded slews (07-17 19:55-20:14). Every other column is unchanged.
+v7  adds ``el_fused_deg``, the elevation of the IMU's fused output (the
+    recorded ``imu_el`` pitch and roll, through the same calibration as
+    ``el_deg``; ``fuse.el_fused``), and ``el_offset_deg``, the fused
+    output's time behaviour on the 07-17 raster: el_fused - el_deg split
+    into a constant, a lag term k * (d el / dt), an elevation-locked profile
+    and a sample-to-sample remainder; ``el_offset_deg`` is the lag term plus
+    the remainder (``fuse.el_offset``), NaN off the raster and on rows whose
+    roll straddles +/-180 deg. ``el_deg + el_offset_deg`` is the raster's
+    elevation with the box's sway seen by the gyro, keeping the
+    accelerometer's zero and el calibration: the accelerometer reads apparent
+    gravity, which follows the suspension, so ``el_deg`` misses most of the
+    sway. k is fitted on the raster (-41.27 ms); it and the profile are
+    recorded in the provenance (``el_fused_v7``). New flag bit 17
+    ``FUSED_WRAP_STRADDLE``: the recorder's linear mean of a fused angle
+    (roll or yaw) over an integration whose samples straddle +/-180 deg
+    (``fuse.wrap_straddle``); yaw does not enter ``el_fused_deg``, and
+    ``el_fused_deg`` keeps the recorded value on flagged rows. ``quality``
+    and every other column are unchanged.
 
 Run::
 
@@ -149,8 +167,8 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-VERSION = "v6"
-SCHEMA_VERSION = 6
+VERSION = "v7"
+SCHEMA_VERSION = 7
 # Sense of the derived azimuth relative to the motor and pot counts. The
 # physical azimuth is left-handed about the boresight (v5; memos 002, 003),
 # while eigsep_base.rotations.mount_rotation turns +az right-handedly, so the
@@ -386,6 +404,35 @@ def raster_axle(data_dir, index, eras, cal):
     }
 
 
+def _powered(d):
+    """Rows where imu_el reported ('update') with a finite acceleration."""
+    return (d["imu_el_status"] == "update") & np.isfinite(d["imu_el_accel_x"])
+
+
+def raster_el_offset(data_dir, index, cal):
+    """The elevation offset on the 07-17 raster's rows (v7, fuse.el_offset).
+
+    Every row of ``fuse.RASTER_UTC`` with a sound clock whose roll does not
+    straddle +/-180 deg enters the fit. Loaded on its own, like the axle, so
+    k is the same whatever window the table is built over. Returns
+    ``({(file, sample_idx): offset}, info)``.
+    """
+    r0, r1 = (_utc_ts(x) for x in fuse.RASTER_UTC)
+    r = extract.load_window(data_dir, r0, r1, index=index)
+    straddle = fuse.wrap_straddle(r["imu_el_roll"], _powered(r))
+    sel = (r["time"] >= r0) & (r["time"] <= r1)
+    u = fuse.imu_unit(_accel(r)[sel], cal["accel_bias"])
+    offset, info = fuse.el_offset(
+        fuse.el_fused(r["imu_el_pitch"][sel], r["imu_el_roll"][sel], cal["M"]),
+        fuse.el_from_unit(u, cal["M"]), r["time"][sel],
+        use=~straddle[sel] & ~r["hdr_time_bad"][sel].astype(bool))
+    keys = zip(r["file_name"][sel], r["sample_idx"][sel].astype(int))
+    info = {"window_utc": list(fuse.RASTER_UTC),
+            "n_window_rows": int(sel.sum()),
+            "n_roll_straddle": int(straddle[sel].sum()), **info}
+    return dict(zip(keys, offset)), info
+
+
 def build(data_dir, t_start, t_stop, campaign_dir, index=None):
     if index is None:
         index = extract.file_time_index(data_dir)
@@ -456,6 +503,33 @@ def build(data_dir, t_start, t_stop, campaign_dir, index=None):
     tilt_noise, n_pairs = fuse.tilt_noise_deg(u, axle, static, d["file_index"])
     sigma_tilt = np.where(np.isfinite(tilt),
                           np.hypot(tilt_noise, fuse.IMU_TILT_AXIS_SIGMA), np.nan)
+
+    # v7: the fused elevation on every row, its wrap-straddle flag, and the
+    # elevation offset on the raster's rows (NaN elsewhere).
+    el_f = fuse.el_fused(d["imu_el_pitch"], d["imu_el_roll"], cal["M"])
+    powered = _powered(d)
+    straddle = {a: fuse.wrap_straddle(d[f"imu_el_{a}"], powered)
+                for a in ("roll", "yaw")}
+    flags[straddle["roll"] | straddle["yaw"]] |= fuse.FLAG_FUSED_WRAP_STRADDLE
+    by_key, offset_info = raster_el_offset(data_dir, index, cal)
+    el_offset = np.array([by_key.get((f, int(i)), np.nan) for f, i in
+                          zip(d["file_name"], d["sample_idx"])])
+    el_fused_info = {
+        "convention": ("R = Rz(-yaw) Rx(pitch) Ry(roll), sensor to world; "
+                       "el_fused = atan2(g_y, g_z), g = M f, f = R's third "
+                       "row (yaw does not enter)"),
+        "el_offset": offset_info,
+        "el_offset_rule": ("el_offset_deg = k * rate + r on the raster rows "
+                           "(fuse.el_offset), NaN elsewhere; el_deg + "
+                           "el_offset_deg is the raster's corrected elevation"),
+        "fused_wrap_straddle": {"dev_deg": fuse.FUSED_WRAP_DEV_DEG,
+                                "ref_deg": fuse.FUSED_WRAP_REF_DEG,
+                                "window_rows": fuse.FUSED_WRAP_WINDOW,
+                                "n_roll": int(straddle["roll"].sum()),
+                                "n_yaw": int(straddle["yaw"].sum())},
+        "n_el_fused": int(np.isfinite(el_f).sum()),
+        "n_el_offset": int(np.isfinite(el_offset).sum()),
+    }
     imu_info = {
         "calibration": {"source": "header/imu_calibration['imu_el']",
                         **cal_info,
@@ -479,6 +553,7 @@ def build(data_dir, t_start, t_stop, campaign_dir, index=None):
         "n_el_undefined_tilt": int(undefined.sum()),
         "uncommanded_on": "accelerometer el where imu_el_deg is finite",
         "n_tilt": int(np.isfinite(tilt).sum()),
+        "el_fused": el_fused_info,
     }
 
     # Height: the era's antenna height (era_heights). v4 no longer overrides it
@@ -528,6 +603,8 @@ def build(data_dir, t_start, t_stop, campaign_dir, index=None):
         "el_sigma_deg": sigma_el,
         "tilt_deg": tilt,
         "tilt_sigma_deg": sigma_tilt,
+        "el_fused_deg": el_f,
+        "el_offset_deg": el_offset,
         "height_m": height,
         "height_sigma_m": sigma_h,
         "quality": quality,
@@ -587,6 +664,7 @@ def main():
     table, files, motor_el_sigma, imu_info = build(
         data_dir, t0, t1, campaign_dir, index=index)
     heights, height_path = era_heights(campaign_dir)
+    el_fused_info = imu_info.pop("el_fused")
     n = table["t_utc"].size
     commit, dirt_outside = git_describe(
         os.path.join(HERE, "..", "..", "..", ".."), scope=HERE)
@@ -600,7 +678,7 @@ def main():
         "version": VERSION,
         "schema_version": SCHEMA_VERSION,
         "generated_utc": generated,
-        "generated_by": ("Claude Code session for C. H. Bye (v6); Claude Code session for Aaron (v5); "
+        "generated_by": ("Claude Code session for C. H. Bye (v6, v7); Claude Code session for Aaron (v5); "
                          "Claude Code sessions for C. H. Bye (v3, v4); Claude Code "
                          "session for Aaron (v2.0); pointing-analyst (v1.x)"),
         "generator": "data-analysis/notebooks/arp/marjum-2026-07/pointing/build_table.py",
@@ -635,6 +713,7 @@ def main():
             "tilt_axis": fuse.IMU_TILT_AXIS_SIGMA,
         },
         "imu_el_v6": imu_info,
+        "el_fused_v7": el_fused_info,
         "flag_bits": {int(k): v for k, v in fuse.FLAG_NAMES.items()},
         "caveats": [
             "imu_az is dead from 07-16 onward (0% finite) and intermittent "
@@ -694,6 +773,18 @@ def main():
             "sees vertical acceleration only (horizontal acceleration "
             "enters |a| at second order), and slow rotations of a held box "
             "stay 'ok'.",
+            "v7: el_fused_deg is the elevation of the IMU's fused output "
+            "(recorded imu_el pitch and roll, linear means over the "
+            "integration; through the same calibration M as el_deg). "
+            "el_offset_deg = k * d(el_deg)/dt + r on the 07-17 raster only "
+            "(NaN elsewhere, where el hardly moves): the fused output's lag "
+            "term and sample-to-sample remainder about the accelerometer "
+            "el, with the constant and the elevation-locked profile left "
+            "out (el_fused_v7). The lag's cause (the fusion filter's delay "
+            "or the IMU records' timing) is not established; k is fitted. "
+            "FUSED_WRAP_STRADDLE marks rows whose recorded roll or yaw is a "
+            "linear mean across +/-180 deg; el_fused_deg keeps the recorded "
+            "value there and el_offset_deg is NaN on roll straddles.",
         ],
         "params": {
             "window_start_utc": extract.utc(table["t_utc_s"][0]),

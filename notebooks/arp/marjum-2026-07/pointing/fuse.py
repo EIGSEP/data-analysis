@@ -89,6 +89,7 @@ FLAG_AZ_FUSED_FALLBACK = 1 << 13  # no commanded az (no motor / no anchor); v1 f
 FLAG_IMU_NOT_QUASI_STATIC = 1 << 14  # | |a|/g - 1 | > QUASI_STATIC_TOL: tilt and el not static
 FLAG_EL_WRAP_CORRECTED = 1 << 15  # v6 el_deg differs from the firmware mean by > EL_WRAP_FIX_DEG
 FLAG_EL_UNDEFINED_TILT = 1 << 16  # |tilt_deg| > EL_UNDEFINED_TILT_DEG: gravity near the axle
+FLAG_FUSED_WRAP_STRADDLE = 1 << 17  # fused roll or yaw is a linear mean across +/-180 (v7)
 
 FLAG_NAMES = {
     FLAG_NO_METADATA: "NO_METADATA",
@@ -108,6 +109,7 @@ FLAG_NAMES = {
     FLAG_IMU_NOT_QUASI_STATIC: "IMU_NOT_QUASI_STATIC",
     FLAG_EL_WRAP_CORRECTED: "EL_WRAP_CORRECTED",
     FLAG_EL_UNDEFINED_TILT: "EL_UNDEFINED_TILT",
+    FLAG_FUSED_WRAP_STRADDLE: "FUSED_WRAP_STRADDLE",
 }
 
 # Commanded azimuth (v2). The az and el drives never run together and are
@@ -231,6 +233,41 @@ RASTER_UTC = ("2026-07-17 20:26:00", "2026-07-17 21:28:40")
 RASTER_ERA = "~91m"
 RASTER_EL_CONSIST_DEG = 5.0
 RASTER_MIN_ROWS = 1000
+# v7: the fused elevation and the raster's elevation offset.
+#
+# The BNO08x's fused output (imu_el yaw, pitch, roll; the recorder's linear
+# mean over an integration, like every float field) integrates the gyro,
+# while the averaged acceleration reads apparent gravity, which follows the
+# suspension and so misses most of the box's sway. The fused angles
+# describe R = Rz(-yaw) Rx(pitch) Ry(roll), sensor to world (the
+# convention that best matches the measured acceleration on the raster's
+# quasi-static rows); the fused gravity in the sensor frame is R's third
+# row, (-cos p sin r, sin p, cos p cos r), independent of yaw, and
+# el_fused = atan2(g_y, g_z) with g = M f, the firmware calibration's M.
+#
+# On the 07-17 raster, d = el_fused - el_deg is split as
+#   d = c + k * rate + L(el, direction) + r,
+# c the raster mean, rate the elevation rate of el_deg (deg/s, central
+# differences in time), k a fitted lag (least squares on the raster rows),
+# L the mean of d - c - k * rate in EL_OFFSET_BIN_DEG bins of el_deg per
+# sweep direction (the elevation-locked profile; it carries a twice-per-turn
+# calibration term and is degenerate with a beam model's errors along el),
+# and r the sample-to-sample remainder. el_offset_deg = k * rate + r: the
+# fused output's time behaviour, with the accelerometer's zero and
+# el-dependent calibration kept (the raster beam fit's elevation zero takes
+# c). It is defined on the raster only: elsewhere el hardly moves (under
+# 1.2 % of rows per height era move faster than 1 deg/s, filling at most 15
+# of the 72 el bins), so neither k nor L is separable from c there.
+EL_OFFSET_BIN_DEG = 5.0
+EL_OFFSET_JACKKNIFE_BLOCKS = 64   # contiguous blocks for k's error (~1 min)
+# The recorder's linear mean of a fused angle over an integration whose
+# samples straddle +/-180 deg lands 90-180 deg from its neighbours. A row
+# straddles if |angle - its local circular median| > FUSED_WRAP_DEV_DEG,
+# with that median within FUSED_WRAP_REF_DEG of +/-180, the median taken
+# over FUSED_WRAP_WINDOW reporting rows (11 s at 0.537 s).
+FUSED_WRAP_DEV_DEG = 85.0
+FUSED_WRAP_REF_DEG = 30.0
+FUSED_WRAP_WINDOW = 21
 # Accelerometer noise in tilt: from rows whose el moves < STATIC_EL_STEP_DEG
 # against both same-file neighbours (static), the robust scatter of the
 # row-to-row change of u . n, divided by sqrt(2).
@@ -331,6 +368,156 @@ def wrap180(x):
 
 def wrap360(x):
     return np.asarray(x, float) % 360.0
+
+
+def fused_gravity(pitch_deg, roll_deg):
+    """Unit gravity in the sensor frame from the fused angles, (n, 3).
+
+    The third row of R = Rz(-yaw) Rx(pitch) Ry(roll) (v7 block above):
+    ``(-cos p sin r, sin p, cos p cos r)``; yaw does not enter.
+    """
+    p = np.radians(np.asarray(pitch_deg, float))
+    r = np.radians(np.asarray(roll_deg, float))
+    return np.column_stack([-np.cos(p) * np.sin(r), np.sin(p),
+                            np.cos(p) * np.cos(r)])
+
+
+def el_fused(pitch_deg, roll_deg, M):
+    """The fused elevation (deg): ``el_from_unit`` of the fused gravity."""
+    return el_from_unit(fused_gravity(pitch_deg, roll_deg), M)
+
+
+def _rolling(x, window, reduce, min_count=3, chunk=1 << 18):
+    """Centred rolling ``reduce`` (a nan-aware numpy reduction) over
+    ``window`` rows, NaN where fewer than ``min_count`` are finite."""
+    from numpy.lib.stride_tricks import sliding_window_view
+
+    x = np.asarray(x, float)
+    half = window // 2
+    win = sliding_window_view(np.pad(x, half, constant_values=np.nan),
+                              window)
+    out = np.full(x.size, np.nan)
+    for i0 in range(0, x.size, chunk):
+        w = win[i0:i0 + chunk]
+        ok = np.isfinite(w).sum(axis=1) >= min_count
+        if ok.any():
+            out[i0:i0 + chunk][ok] = reduce(w[ok], axis=1)
+    return out
+
+
+def wrap_straddle(angle_deg, valid, window=FUSED_WRAP_WINDOW,
+                  dev_deg=FUSED_WRAP_DEV_DEG, ref_deg=FUSED_WRAP_REF_DEG):
+    """Rows whose recorded fused angle straddled +/-180 deg (v7 block).
+
+    Over the ``valid`` rows in order: the angle about its circular running
+    mean, minus that deviation's running median, larger than ``dev_deg``,
+    where the local circular median (mean plus median deviation) is within
+    ``ref_deg`` of +/-180. False on rows not ``valid``.
+    """
+    x = wrap180(np.asarray(angle_deg, float))
+    idx = np.flatnonzero(np.asarray(valid, bool) & np.isfinite(x))
+    out = np.zeros(x.size, bool)
+    if idx.size == 0:
+        return out
+    a = np.radians(x[idx])
+    mean = np.degrees(np.arctan2(_rolling(np.sin(a), window, np.nanmean),
+                                 _rolling(np.cos(a), window, np.nanmean)))
+    d = wrap180(x[idx] - mean)
+    med = _rolling(d, window, np.nanmedian)
+    dev = np.abs(wrap180(d - med))
+    ref = wrap180(mean + med)
+    out[idx] = (dev > dev_deg) & (np.abs(ref) > 180.0 - ref_deg)
+    return out
+
+
+def el_rate(el_deg, t):
+    """d el / dt (deg/s) by central differences over the finite rows."""
+    el = np.asarray(el_deg, float)
+    out = np.full(el.size, np.nan)
+    ok = np.isfinite(el) & np.isfinite(t)
+    if ok.sum() >= 2:
+        out[ok] = np.gradient(np.unwrap(np.radians(el[ok])),
+                              np.asarray(t, float)[ok]) * 180 / np.pi
+    return out
+
+
+def el_locked(x, el_deg, direction, bin_deg=EL_OFFSET_BIN_DEG):
+    """Mean of ``x`` per el bin and sweep direction, at every row.
+
+    Bins of ``bin_deg`` from -180 deg; ``direction`` is +1 or -1 per row.
+    A bin with no finite ``x`` contributes 0. Returns ``(per_row,
+    {direction: per-bin profile})``.
+    """
+    x = np.asarray(x, float)
+    edges = np.arange(-180, 180 + bin_deg, bin_deg)
+    idx = np.clip(np.digitize(el_deg, edges) - 1, 0, len(edges) - 2)
+    out = np.zeros_like(x)
+    prof = {}
+    for s in (-1, 1):
+        m = direction == s
+        p = np.array([np.nanmean(x[m & (idx == i)])
+                      if np.any(m & (idx == i) & np.isfinite(x)) else 0.0
+                      for i in range(len(edges) - 1)])
+        prof[s] = p
+        out[m] = p[idx[m]]
+    return out, prof
+
+
+def el_offset(el_fused_deg, el_deg, t, use=None, bin_deg=EL_OFFSET_BIN_DEG,
+              n_blocks=EL_OFFSET_JACKKNIFE_BLOCKS):
+    """The raster's elevation offset k * rate + r (v7 block), per row.
+
+    Inputs are the raster's rows in time order; ``use`` (default all)
+    selects the rows that enter the fit, and the offset is NaN on the
+    others and wherever d or the rate is not finite. Returns ``(offset,
+    info)``, ``info`` holding c, k (s) with its formal and block-jackknife
+    errors, and the profile and remainder sizes.
+    """
+    d = wrap180(np.asarray(el_fused_deg, float) - np.asarray(el_deg, float))
+    rate = el_rate(el_deg, t)
+    ok = np.isfinite(d) & np.isfinite(rate)
+    if use is not None:
+        ok &= np.asarray(use, bool)
+    c = d[ok].mean()
+    del0 = d - c
+    k, b = np.polyfit(rate[ok], del0[ok], 1)
+    del1 = np.where(ok, del0 - k * rate, np.nan)
+    direction = np.where(rate < 0, -1, 1)
+    locked, prof = el_locked(del1, el_deg, direction, bin_deg)
+    remainder = del1 - locked
+    offset = np.where(ok, remainder + k * rate, np.nan)
+    resid = del0[ok] - (k * rate[ok] + b)
+    sxx = np.sum((rate[ok] - rate[ok].mean()) ** 2)
+    k_formal = float(np.sqrt(np.sum(resid ** 2) / (ok.sum() - 2) / sxx))
+    blocks = np.array_split(np.flatnonzero(ok), n_blocks)
+    k_jk = []
+    for blk in blocks:
+        keep = ok.copy()
+        keep[blk] = False
+        k_jk.append(np.polyfit(rate[keep], del0[keep], 1)[0])
+    k_jk = np.asarray(k_jk)
+    k_sigma = float(np.sqrt((len(k_jk) - 1) / len(k_jk)
+                            * np.sum((k_jk - k_jk.mean()) ** 2)))
+    lag = k * rate[ok]
+    return offset, {
+        "n_rows": int(ok.sum()),
+        "c_deg": float(c),
+        "k_s": float(k),
+        "k_sigma_s": k_sigma,
+        "k_sigma_formal_s": k_formal,
+        "k_sigma_method": (f"delete-one-block jackknife over {n_blocks} "
+                           "contiguous blocks (the formal error assumes "
+                           "uncorrelated residuals; the sway is not)"),
+        "lag_rms_deg": float(np.sqrt(np.mean(lag ** 2))),
+        "profile_rms_deg": float(np.sqrt(np.mean(locked[ok] ** 2))),
+        "remainder_rms_deg": float(np.sqrt(np.mean(remainder[ok] ** 2))),
+        "offset_rms_deg": float(np.sqrt(np.mean(offset[ok] ** 2))),
+        "profile_bin_deg": bin_deg,
+        "profile_deg": {"el_increasing": [round(float(v), 6)
+                                          for v in prof[1]],
+                        "el_decreasing": [round(float(v), 6)
+                                          for v in prof[-1]]},
+    }
 
 
 def _runs(mask):
