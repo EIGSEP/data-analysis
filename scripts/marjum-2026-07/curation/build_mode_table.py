@@ -110,12 +110,36 @@ FNAME_RE = re.compile(r"corr_(\d{8})_(\d{6})Z")
 # terrain echo puts it 0.57 +- 0.17 m above the first lift to final height
 # ("~91m"), so consumers that use heights must not treat them as one.
 #
-# The 07-17 lift to final height: box-air's accelerometer shows the haul as
-# the only motion event between 17:00 and 19:56 UTC, |a|/g departing from 1
-# by more than 2 % (up to 13 %) at 18:26:49-18:28:21 UTC with the motors
-# parked. The field note's 12:50 MDT is about 22 min late. The two files
-# holding the haul (corr_20260717_182514Z, _182723Z) are "unknown"; ~91m
-# starts with corr_20260717_182932Z.
+# Hauls from box-air's accelerometer ("imu:" tags). A haul row has
+# | |a|/g - 1 | > 2 % (g = 9.80665 m/s^2) with both motor counts unchanged
+# from the previous and the next row; rows within 60 s form one event, an
+# event needs >= 5 rows over >= 5 s, and events within 10 min are one haul.
+# The haul runs from its first to its last such row. Filenames are file
+# CLOSE times, so "unknown" starts at the haul start (the file holding it
+# closes later) and the next era at the close time of the first file that
+# opens after the haul ends.
+#
+# 07-17 lift to final height: 18:26:49-18:28:21 UTC, up to 19 %, the only
+# event between 17:00 and 19:56 UTC; the field note's 12:50 MDT is about
+# 22 min late. The haul is in corr_20260717_182723Z and _182932Z ("unknown");
+# ~91m starts with corr_20260717_183141Z.
+#
+# 07-16 evening raise: two hauls, 01:14:14-01:30:47 and 01:46:24-02:24:52
+# UTC (bursts of about 4 min, up to 22 %), with the pause at the
+# intermediate level between them. They match the coherence edges (leaves
+# the ground class at 19:15-19:20 MDT, at the ~87.5 m level by ~20:15 MDT).
+# Excursions before 01:14 are handling on the ground (box tilted for tests).
+# ~87.5m starts with corr_20260717_022747Z.
+#
+# The fall at the end: 03:02:13-03:04:01 UTC, |a|/g down to 0.26 (free fall)
+# before the IMU stops; the last four files are "unknown".
+#
+# Kept: the 07-15 lift (no IMU rows in the recorder gap), the 07-17 battery
+# lowering and re-raise (box-air's IMU off from 21:28:32 to 07-18 01:10:17
+# UTC), and the 07-16 lowering. Its accelerometer shows handling from 15:27
+# to 16:37 UTC and a short event at 14:47 UTC, minutes after the RF-chain
+# reboot; whether the box came down for that reboot is not settled by the
+# accelerometer, so the power-off time is kept.
 #
 # Each entry: (start_utc_inclusive, label, source_tag); times in UTC, MDT+6 h.
 # --------------------------------------------------------------------------
@@ -125,14 +149,15 @@ HEIGHT_ERAS = [
     ("2026-07-15T23:11:00Z", "~30m",    "coherence:suspended-from-1711-MDT-7/15"),
     ("2026-07-16T17:14:00Z", "unknown", "fieldnotes:lowered-power-cycle-1114-MDT-7/16"),
     ("2026-07-16T23:27:00Z", "~2m",     "fieldnotes:on-ground-tests-1727-1915-MDT-7/16"),
-    ("2026-07-17T01:15:00Z", "unknown", "coherence:raise-from-1915-MDT-7/16-pause-at-30m"),
-    ("2026-07-17T02:30:00Z", "~87.5m",  "fieldnotes:raised-87.5m-by-2030-MDT-7/16"),
-    ("2026-07-17T18:25:00Z", "unknown", "imu:lift-accel-1826-1828Z"),
-    ("2026-07-17T18:29:30Z", "~91m",    "imu:lift-accel-1826-1828Z;fieldnotes:final-height-91m"),
+    ("2026-07-17T01:14:14Z", "unknown", "imu:raise-accel-011414-022452Z;coherence:pause-at-30m"),
+    ("2026-07-17T02:27:47Z", "~87.5m",  "imu:raise-accel-011414-022452Z;fieldnotes:raised-87.5m-by-2030-MDT-7/16"),
+    ("2026-07-17T18:26:49Z", "unknown", "imu:lift-accel-182649-182821Z"),
+    ("2026-07-17T18:31:41Z", "~91m",    "imu:lift-accel-182649-182821Z;fieldnotes:final-height-91m"),
     ("2026-07-17T21:28:00Z", "unknown", "fieldnotes:battery-out-lowered-1528-MDT-7/17"),
     ("2026-07-17T23:41:00Z", "~2m",     "coherence:ground-class-1741-1823-MDT-7/17"),
     ("2026-07-18T00:23:00Z", "unknown", "coherence:re-raise-1823-1854-MDT-7/17"),
     ("2026-07-18T00:54:00Z", "~91m-reraise", "coherence:suspended-from-1854-MDT-7/17;S11:+0.57m-above-first-lift"),
+    ("2026-07-18T03:02:13Z", "unknown", "imu:fall-accel-030213-030401Z"),
 ]
 
 # Box-air 1 MHz EMI detection. a*_comb4mhz_score (a 16.4-channel harmonic sum
