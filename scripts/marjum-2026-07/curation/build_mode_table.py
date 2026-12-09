@@ -110,6 +110,13 @@ FNAME_RE = re.compile(r"corr_(\d{8})_(\d{6})Z")
 # terrain echo puts it 0.57 +- 0.17 m above the first lift to final height
 # ("~91m"), so consumers that use heights must not treat them as one.
 #
+# The 07-17 lift to final height: box-air's accelerometer shows the haul as
+# the only motion event between 17:00 and 19:56 UTC, |a|/g departing from 1
+# by more than 2 % (up to 13 %) at 18:26:49-18:28:21 UTC with the motors
+# parked. The field note's 12:50 MDT is about 22 min late. The two files
+# holding the haul (corr_20260717_182514Z, _182723Z) are "unknown"; ~91m
+# starts with corr_20260717_182932Z.
+#
 # Each entry: (start_utc_inclusive, label, source_tag); times in UTC, MDT+6 h.
 # --------------------------------------------------------------------------
 HEIGHT_ERAS = [
@@ -120,7 +127,8 @@ HEIGHT_ERAS = [
     ("2026-07-16T23:27:00Z", "~2m",     "fieldnotes:on-ground-tests-1727-1915-MDT-7/16"),
     ("2026-07-17T01:15:00Z", "unknown", "coherence:raise-from-1915-MDT-7/16-pause-at-30m"),
     ("2026-07-17T02:30:00Z", "~87.5m",  "fieldnotes:raised-87.5m-by-2030-MDT-7/16"),
-    ("2026-07-17T18:50:00Z", "~91m",    "fieldnotes:final-height-91m-1250-MDT"),
+    ("2026-07-17T18:25:00Z", "unknown", "imu:lift-accel-1826-1828Z"),
+    ("2026-07-17T18:29:30Z", "~91m",    "imu:lift-accel-1826-1828Z;fieldnotes:final-height-91m"),
     ("2026-07-17T21:28:00Z", "unknown", "fieldnotes:battery-out-lowered-1528-MDT-7/17"),
     ("2026-07-17T23:41:00Z", "~2m",     "coherence:ground-class-1741-1823-MDT-7/17"),
     ("2026-07-18T00:23:00Z", "unknown", "coherence:re-raise-1823-1854-MDT-7/17"),
