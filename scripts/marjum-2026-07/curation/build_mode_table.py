@@ -147,7 +147,12 @@ HEIGHT_ERAS = [
     ("2026-07-12T00:00:00Z", "~2m",     "fieldnotes:deflection-0.97m-loaded-160lb"),
     ("2026-07-15T21:29:00Z", "unknown", "recorder-gap-1529-1711-MDT-7/15:lifted-with-boxair-on"),
     ("2026-07-15T23:11:00Z", "~30m",    "coherence:suspended-from-1711-MDT-7/15"),
-    ("2026-07-16T17:14:00Z", "unknown", "fieldnotes:lowered-power-cycle-1114-MDT-7/16"),
+    # Jul 16 morning: box-air came down to the ground for the power cycle
+    # (field notes), at a time nobody recorded.  The accelerometer shows
+    # handling from 14:47:37 UTC (5 min after the 08:42 MDT RF-chain
+    # reboot) and hauling 15:27-16:37 UTC; with no way to tell when it
+    # left ~30 m, the whole stretch from the first event is "unknown".
+    ("2026-07-16T14:47:37Z", "unknown", "imu:handling-from-144737Z;fieldnotes:lowered-morning-7/16"),
     ("2026-07-16T23:27:00Z", "~2m",     "fieldnotes:on-ground-tests-1727-1915-MDT-7/16"),
     ("2026-07-17T01:14:14Z", "unknown", "imu:raise-accel-011414-022452Z;coherence:pause-at-30m"),
     ("2026-07-17T02:27:47Z", "~87.5m",  "imu:raise-accel-011414-022452Z;fieldnotes:raised-87.5m-by-2030-MDT-7/16"),
