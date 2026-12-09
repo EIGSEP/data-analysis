@@ -31,7 +31,11 @@ derived/beam/empirical_raster_v0008-v0011:
    2026-11-04) that is the default: the fitted tilt predicts the held-out stripes no
    better, so the lean is not resolved and not fitted. The fitted-tilt variant
    (--tilt fit) goes in <output>/variant_fitted_tilt; v0017 and earlier, on tables
-   without tilt_deg, need --tilt fit.
+   without tilt_deg, need --tilt fit. --tilt per-sample-imu takes the IMU's tilt on
+   every row instead of its mean: the box rocks during the raster (v6 tilt_deg
+   0.9 deg rms about its mean over the raster, down to 0.1 deg). The other corrections are fitted
+   as with fixed-imu; params[5] is then 0 and diagnostics.npz holds the per-sample
+   tilt (axle_tilt_deg).
 4. Beams: ell_max and a spectral basis (PCA or DPSS) from the normalized HFSS
    fields; JointBeamFit at prior weights 1e-2, 1e-3, 1e-4, chosen on the
    validation stripes, then refitted on all samples and exported. --penalty
@@ -79,7 +83,7 @@ RELEASE = CAMPAIGN / 'imgs/fits/v0005_marjum_geometry/shared.json'   # --release
 POSITIONS = 'posterior-mean'      # --positions: 'posterior-mean' (memo 002's adopted values) or 'release'
 MEMO002 = CAMPAIGN.parent / 'memos/memo-002-marjum-2026-07-geometry/tables/summary.json'
 GEOMETRY = 'tilt'                 # --geometry: 'tilt' (tx_fit.TILT_CANDIDATES) or 'legacy' (GEOMETRY_CANDIDATES)
-TILT = 'fixed-imu'                # --tilt: 'fixed-imu' (held at the IMU's, v6; v0018) or 'fit' (the candidates' tilt)
+TILT = 'fixed-imu'                # --tilt: 'fixed-imu' (held at the IMU's, v6; v0018), 'per-sample-imu' or 'fit'
 TILT_VARIANT = 'variant_fitted_tilt'   # where the fitted-tilt variant of a fixed-IMU-tilt product goes
 HEIGHT_ERA = '~91m'                # the raster's era; rows of any other era are dropped
 RASTER = ('2026-07-17 20:26:00', '2026-07-17 21:28:40')
@@ -244,6 +248,19 @@ def imu_tilt(raw, data):
                 sigma_rule='hypot(tilt_axis, tilt_noise / sqrt(N_eff)) from the table\'s sensor_sigmas_deg')
 
 
+def hold_tilt(model, raw, tau_imu, mode):
+    """The model with the axle tilt a --tilt mode holds: tau_IMU (fixed-imu), the
+    IMU's tilt_deg on every row (per-sample-imu), or none (fit: it is fitted)."""
+    if mode == 'fit':
+        return model
+    assert tau_imu is not None, '--tilt %s needs a pointing table with tilt_deg (v6)' % mode
+    if mode == 'fixed-imu':
+        return dataclasses.replace(model, axle_tilt_deg=tau_imu['tau_deg'])
+    tilt = np.asarray(raw['tilt'], float)
+    assert np.all(np.isfinite(tilt)), '--tilt per-sample-imu needs tilt_deg on every row'
+    return dataclasses.replace(model, axle_tilt_deg=tilt)
+
+
 def tilt_jackknife(data, fields_teeth, model, name, free):
     """Delete-one-stripe jackknife of a geometry candidate over the training stripes:
     the candidate refitted with each training stripe left out, as fit_geometry fits it.
@@ -304,10 +321,9 @@ def main(output, teeth_path, flags, bases, maxiter, concentration_min):
              model.az_offset_deg, model.alpha0_deg, at_zero)
     candidates = bm.TILT_CANDIDATES if GEOMETRY == 'tilt' else bm.tx_fit.GEOMETRY_CANDIDATES
     tau_imu = imu_tilt(raw, data)
-    if TILT == 'fixed-imu':
-        # Variant F: the tilt held at the IMU's, every other correction fitted as in the headline.
-        assert tau_imu is not None, '--tilt fixed-imu needs a pointing table with tilt_deg (v6)'
-        model = dataclasses.replace(model, axle_tilt_deg=tau_imu['tau_deg'])
+    model = hold_tilt(model, raw, tau_imu, TILT)
+    if TILT != 'fit':
+        # The tilt held at the IMU's (its mean, or per row), every other correction fitted.
         candidates = tuple((name, free) for name, free in candidates if 5 not in free)
     params, best_geometry, geometry_table, _ = bm.fit_geometry(data, fields_teeth, model, candidates=candidates)
     if TILT == 'fixed-imu':
@@ -327,6 +343,9 @@ def main(output, teeth_path, flags, bases, maxiter, concentration_min):
         except ValueError:
             pass
         tilt['configuration'] = 'tilt fixed at tau_IMU (pointing v6); the fitted-tilt variant is %s' % variant
+    elif TILT == 'per-sample-imu':
+        tilt.update(tau_deg=None, configuration='tilt per row from the IMU (pointing v6 tilt_deg; '
+                                                'diagnostics.npz axle_tilt_deg), plus axle_tilt_delta_deg = 0')
     else:
         tilt['configuration'] = 'tilt fitted with the geometry candidates (--tilt fit)'
     free = dict(candidates)[best_geometry]
@@ -431,7 +450,8 @@ def main(output, teeth_path, flags, bases, maxiter, concentration_min):
             empirical_refit=final_prediction, empirical_exported=exported, initial_coeff=c0, heldout_coeff=coeff,
             coeff=final_coeff, heldout_gain=gain, final_gain=final_gain, exported_gain=export_gain,
             params=params, spectral_at_teeth=basis.evaluate(freqs), spectral_at_hfss=basis.A,
-            native_hfss_freqs=native_f)
+            native_hfss_freqs=native_f,
+            **({'axle_tilt_deg': model.axle_tilt_deg} if np.ndim(model.axle_tilt_deg) else {}))
         pd.DataFrame(all_metrics).to_csv(output / 'metrics.csv', index=False)
         (output / 'optimization.json').write_text(json.dumps(optimizations, indent=2) + '\n')
     optimizations.append(dict(stage='geometry_tilt', basis=None, **tilt))
@@ -461,8 +481,9 @@ def main(output, teeth_path, flags, bases, maxiter, concentration_min):
         pointing_rule='az_deg: commanded azimuth (motor counts plus one pot offset per anchor segment), '
                       'left-handed about the boresight from pointing table v5; el_deg: IMU',
         convention='highline',
-        rotation='v_ENU = Rz(psi) Ry(axle_tilt_delta) Rx(el + el_zero_delta) Rz(az + az_offset + az_zero_delta) '
-                 'v_body, psi = %.3f deg (eigsep_data.beam_mapping.TxGeometryModel)' % PSI_DEG,
+        rotation='v_ENU = Rz(psi) Ry(%s) Rx(el + el_zero_delta) Rz(az + az_offset + az_zero_delta) '
+                 'v_body, psi = %.3f deg (eigsep_data.beam_mapping.TxGeometryModel)'
+                 % ('tilt_deg + axle_tilt_delta' if TILT == 'per-sample-imu' else 'axle_tilt_delta', PSI_DEG),
         az_offset_deg=model.az_offset_deg, alpha0_deg=model.alpha0_deg,
         table_az_zero_from_highline_deg=model.az_offset_deg + geometry['az_zero_delta_deg'],
         geometry=geometry, geometry_model=best_geometry,
@@ -507,9 +528,9 @@ if __name__ == '__main__':
                         help='geometry candidates: axle tilt with the transmitter fixed, or the v0012-v0014 set')
     parser.add_argument('--pointing', default='curation/pointing_table.parquet',
                         help='pointing table (v5 or v6): a path, or relative to the campaign')
-    parser.add_argument('--tilt', choices=['fixed-imu', 'fit'], default='fixed-imu',
-                        help="axle tilt: held at the IMU's (v6 tilt_deg; the v0018 configuration), or fitted with "
-                             "the geometry candidates (the variant; needed on v5)")
+    parser.add_argument('--tilt', choices=['fixed-imu', 'per-sample-imu', 'fit'], default='fixed-imu',
+                        help="axle tilt: held at the IMU's mean (v6 tilt_deg; the v0018 configuration), the IMU's "
+                             "on every row, or fitted with the geometry candidates (the variant; needed on v5)")
     parser.add_argument('--teeth', default=str(CAMPAIGN / 'derived/beam/tooth_selection_v0002.json'))
     parser.add_argument('--flags', default=str(CAMPAIGN / 'derived/beam/raster_flags_v0002.npz'),
                         help="raster flags npz, or 'none' (the fit a flags product is built on)")
