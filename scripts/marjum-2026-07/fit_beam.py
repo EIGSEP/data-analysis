@@ -12,7 +12,10 @@ derived/beam/empirical_raster_v0008-v0011:
    last minutes are of unknown height in the 2026-10-18 mode table.
 2. Background under each tooth: tx_background.tooth_background (local DPSS,
    150 ns, FM excluded). Broadband dropouts are masked by the gap-ratio test;
-   raster flags (sample flags and tooth spikes) are applied.
+   raster flags (sample flags and tooth spikes) are applied. First, the
+   correlator's 187.5 MHz clock spur (CLOCK_SPURS) is subtracted from box-air's
+   channel 768: the background masks the tooth and cannot see it (not in v0018
+   and earlier; the 187.5 MHz tooth's mean amplitude drops by 0.8 %).
 3. Geometry: highline pointing convention (psi = 142.164 deg). Antenna and
    transmitter positions are memo 002's adopted posterior means (--positions
    posterior-mean, the default from v0015), or the release's selected state
@@ -91,6 +94,12 @@ TILT = 'fixed-imu'                # --tilt: 'fixed-imu' (held at the IMU's, v6; 
 TILT_VARIANT = 'variant_fitted_tilt'   # where the fitted-tilt variant of a fixed-IMU-tilt product goes
 HEIGHT_ERA = '~91m'                # the raster's era; rows of any other era are dropped
 RASTER = ('2026-07-17 20:26:00', '2026-07-17 21:28:40')
+# Correlator clock spurs in a tooth channel: a constant count that tooth_background, which masks
+# every tooth, cannot see. Subtracted from the raw spectra before the background step. Measured on
+# the calibrator visits bracketing this raster (RFAMB and RFNON dwells, P_c - mean(P_c+-1, P_c+-2));
+# the error is the visit series' scatter transferred across the 343-min span they bracket.
+CLOCK_SPURS = (dict(antenna='box-air', channel=768, freq_mhz=187.5, counts=2.65e4, sigma_counts=0.42e4,
+                    source='calibrator visits 2026-07-17 19:19-19:44 and 07-18 01:26-02:57 UTC'),)
 PSI_DEG = 142.164                 # highline direction, deg ccw from East (known_quantities v0001)
 DF = 250.0 / 1024
 FM_MHZ = (87.0, 108.5)
@@ -196,7 +205,7 @@ def load_data(teeth, concentration_min):
     j = j[at_height].reset_index(drop=True)
     glitch = reversal_glitches(j.el_deg.to_numpy())
     j = j[~glitch].reset_index(drop=True)
-    raw = np.asarray(bundle.data[j.bundle_row.to_numpy()], float)
+    raw = subtract_clock_spurs(bundle.data[j.bundle_row.to_numpy()], 'box-air')
     channels = np.asarray(sorted(teeth))
     fm = (freq > FM_MHZ[0]) & (freq < FM_MHZ[1])
     background = tooth_background(raw, freq, channels, exclude=fm, limits_mhz=BACKGROUND_LIMITS_MHZ,
@@ -213,6 +222,15 @@ def load_data(teeth, concentration_min):
                 az_v1=j.az_fused_deg.to_numpy(), data=tooth - background, good=good, channels=channels,
                 files=sorted(set(j.file.astype(str))), n_glitches=int(glitch.sum()), point_prov=point_prov,
                 n_off_height=n_off_height)
+
+
+def subtract_clock_spurs(raw, antenna, spurs=CLOCK_SPURS):
+    """Raw spectra (nrow, nchan) with each of the antenna's clock spurs subtracted."""
+    out = np.array(raw, float)
+    for spur in spurs:
+        if spur['antenna'] == antenna:
+            out[:, spur['channel']] -= spur['counts']
+    return out
 
 
 def apply_flags(raw, flags):
@@ -522,7 +540,8 @@ def main(output, teeth_path, flags, bases, maxiter, concentration_min):
         background=dict(method='local DPSS (eigsep_data.beam_mapping.tx_background)', halfwidth_ns=150.0,
                         window_mhz=48.0, excluded_mhz=list(FM_MHZ), limits_mhz=list(BACKGROUND_LIMITS_MHZ),
                         concentration_min=concentration_min if concentration_min is not None
-                        else 'legacy floor(2NW)+1 modes (v0009-v0011)'),
+                        else 'legacy floor(2NW)+1 modes (v0009-v0011)',
+                        clock_spurs_subtracted=list(CLOCK_SPURS)),
         tooth_selection=dict(path=workspace_path(teeth_path), version=selection['version'],
                              channels=len(selection['channels'])),
         flags=dict(path=None if flags == 'none' else workspace_path(flags), version=flag_prov['version'],
