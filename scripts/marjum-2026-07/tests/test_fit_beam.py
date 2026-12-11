@@ -87,3 +87,14 @@ def test_hold_elevation(fit_beam):
         fit_beam.hold_elevation(
             model, dict(raw, el_offset=np.array([0.1, np.nan, 0.2])),
             'corrected')
+
+
+def test_subtract_clock_spurs(fit_beam):
+    raw = np.arange(4 * 1024, dtype=float).reshape(4, 1024)
+    out = fit_beam.subtract_clock_spurs(raw, 'box-air')
+    np.testing.assert_array_equal(out[:, 768], raw[:, 768] - 2.65e4)
+    others = np.arange(1024) != 768
+    np.testing.assert_array_equal(out[:, others], raw[:, others])
+    assert raw[0, 768] == 768                 # the input is not modified
+    np.testing.assert_array_equal(
+        fit_beam.subtract_clock_spurs(raw, 'box-gnd'), raw)
