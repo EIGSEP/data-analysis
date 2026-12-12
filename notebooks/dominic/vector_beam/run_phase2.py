@@ -158,8 +158,7 @@ def score(inp, geometry, valid_rows):
 def phase2_geometry(inp):
     """Pointing table v3 + v0013 geometry for every row of ``inp``, and
     the two row selections. Returns (geometry, joined, sel_b, az, el)."""
-    cache = np.load(pipeline.CACHE, allow_pickle=True)
-    j = join_pointing(inp["times"], str(cache["data_dir"]))
+    j = join_pointing(inp["times"], str(pipeline.DATA_DIR))
     joined = np.isfinite(j.az_deg.to_numpy()) & np.isfinite(
         j.el_deg.to_numpy()
     )

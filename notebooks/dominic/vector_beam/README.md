@@ -40,9 +40,10 @@ prior.
 `pipeline.py` reproduces the September study's inputs on purpose, so a
 change in a result can be traced to the method or to the inputs, never
 both. It still uses potentiometer azimuth via `extract_beam_mapping_data`
-and the geometry in `joint_fit_cache.npz` (set `VECTOR_BEAM_CACHE`; it is
-not committed), fitted by the since-removed `fit_multi_freq_joint` in
-`beam_sim`'s rotation convention. Moving to `load_bundle`, pointing table
+(`VECTOR_BEAM_DATA`, `WINDOW`). The September geometry, fitted by the
+since-removed `fit_multi_freq_joint` in `beam_sim`'s rotation convention, is
+in `joint_fit_cache.npz` (`VECTOR_BEAM_CACHE`; not committed): only
+`regression_check.py` needs it. Moving to `load_bundle`, pointing table
 v3 and geometry release v0004 is the next step.
 
 ## Known results (September 2026, reproduced 2026-10-20)
