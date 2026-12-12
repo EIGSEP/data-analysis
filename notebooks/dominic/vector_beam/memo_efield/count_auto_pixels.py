@@ -4,8 +4,8 @@ integrations and pixels (Phase 2 pointing selection, v0013 geometry) as the
 E-field inputs, against the cross-correlation inputs and the E-field solve
 (mount L). Auto recipe: DPSS-reduced sky tones, weak arm scaled, time- and
 frequency-axis RFI flags left NaN (no baseline replacement),
-fit_dpss_interleaved_fix with the trust mask. Run after compute_beams.py; needs
-VECTOR_BEAM_CACHE as pipeline.py does.
+fit_dpss_interleaved_fix with the trust mask. Run after compute_beams.py; reads
+the data from VECTOR_BEAM_DATA as pipeline.py does.
 
 Output: output/auto_pixels.json.
 """
@@ -22,10 +22,7 @@ from mounts import INPUTS, MAP_D, OUT, tooth_freq  # also puts ../ on sys.path
 import pipeline as P  # noqa: E402
 
 z = np.load(INPUTS)
-cache = np.load(P.CACHE, allow_pickle=True)
-ext = extract_beam_mapping_data(P.Path(str(cache["data_dir"])), str(cache["start_time"]),
-                                str(cache["end_time"]), file_patterns=("*.h5", "*.hdf5"),
-                                sweep_slice=slice(int(cache["sweep_slice_start"]), None))
+ext = extract_beam_mapping_data(P.DATA_DIR, *P.WINDOW, file_patterns=("*.h5", "*.hdf5"))
 assert np.allclose(np.asarray(ext["times"], float), z["times"]), "integration axes differ"
 sky, freqs = ext["sky"], ext["freqs"]
 az = extract_clean_pot_data_v2(np.copy(ext["pot_az_angle"]), ext["az_pos"] / (113 / 1.8))

@@ -8,8 +8,7 @@ def spy(*a, **k):
 vb.reduce_cross = spy
 import pipeline, run_phase2 as R, geometry_v0013
 inp = pipeline.load()
-cache = np.load(pipeline.CACHE, allow_pickle=True)
-j = R.join_pointing(inp["times"], str(cache["data_dir"]))
+j = R.join_pointing(inp["times"], str(pipeline.DATA_DIR))
 ok = np.isfinite(j.az_deg.to_numpy()) & np.isfinite(j.el_deg.to_numpy())
 az = np.where(ok, j.az_deg.to_numpy(), 0.0); el = np.where(ok, j.el_deg.to_numpy(), 0.0)
 sel = ok & (j.quality == "ok").to_numpy() & (j.rfswitch == "RFANT").to_numpy()

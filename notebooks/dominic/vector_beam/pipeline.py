@@ -38,8 +38,18 @@ from eigsep_data.rfi import (
 )
 from eigsep_data.beam_mapping import vector_beam as vb
 
-#: Geometry fitted by fit_multi_freq_joint on 2026-09-17 against the
-#: corrected frequency axis, plus the data window it was fitted on.
+#: Data directory, window and channels of the solve (box-air's raster, 6810
+#: integrations). These replace the uncommitted ``joint_fit_cache.npz``.
+DATA_DIR = Path(
+    os.environ.get(
+        "VECTOR_BEAM_DATA", Path(__file__).resolve().parents[3] / "data"
+    )
+)
+WINDOW = ("2026-07-17T20:27:36.5Z", "2026-07-17T21:28:40Z")
+D_IDX = np.arange(60, 90)  # 171.9-228.5 MHz
+
+#: Optional: the September 2026 geometry (fit_multi_freq_joint, 2026-09-17),
+#: needed only by regression_check.py. Not committed.
 CACHE = Path(
     os.environ.get(
         "VECTOR_BEAM_CACHE",
@@ -136,13 +146,8 @@ def load(require_bracketed_fill=True):
     """require_bracketed_fill=False reproduces the September inputs
     exactly; the default NaNs DPSS fills that are extrapolations (see
     vb.reduce_cross)."""
-    cache = np.load(CACHE, allow_pickle=True)
     ext = extract_beam_mapping_data(
-        Path(str(cache["data_dir"])),
-        str(cache["start_time"]),
-        str(cache["end_time"]),
-        file_patterns=("*.h5", "*.hdf5"),
-        sweep_slice=slice(int(cache["sweep_slice_start"]), None),
+        DATA_DIR, *WINDOW, file_patterns=("*.h5", "*.hdf5")
     )
     freqs = ext["freqs"]
     sky, ground, cross = ext["sky"], ext["ground"], ext["cross"]
@@ -191,25 +196,28 @@ def load(require_bracketed_fill=True):
         require_bracketed_fill=require_bracketed_fill,
     )
 
-    beam, _, _ = read_beam()
-    nside = int(np.sqrt(beam.shape[-1] / 12))
-    theta = float(cache["best_theta"])
-    phi = float(cache["best_phi"])
-    alpha = float(cache["best_alpha"])
-    pxs, r_hat, E1v, E2v = transmitter_fields(
-        theta, phi, alpha, np.deg2rad(az_deg), np.deg2rad(el_deg), nside
-    )
+    beam, _, hfss_mhz = read_beam()
+    geometry = None
+    if CACHE.exists():
+        cache = np.load(CACHE, allow_pickle=True)
+        nside = int(np.sqrt(beam.shape[-1] / 12))
+        geometry = transmitter_fields(
+            *(float(cache[f"best_{k}"]) for k in ("theta", "phi", "alpha")),
+            np.deg2rad(az_deg),
+            np.deg2rad(el_deg),
+            nside,
+        )
 
-    freqs_shifted = np.asarray(cache["freqs_shifted"])
     channels = []
-    for d, h in zip(cache["freq_map_d_idx"], cache["freq_map_h_idx"]):
-        d, h = int(d), int(h)
+    for d in D_IDX:
+        d = int(d)
+        h = int(np.argmin(np.abs(np.asarray(hfss_mhz) - freqs_mhz[d])))
         Ex, Ey = Ex_hat[:, d], Ey_hat[:, d]
         channels.append(
             dict(
                 d_idx=d,
                 h_idx=h,
-                freq_mhz=float(freqs_shifted[d]),
+                freq_mhz=float(freqs_mhz[d]),
                 valid=~bad_time & np.isfinite(Ex) & np.isfinite(Ey),
                 Ex=Ex,
                 Ey=Ey,
@@ -218,10 +226,9 @@ def load(require_bracketed_fill=True):
             )
         )
     return dict(
-        geometry=(pxs, r_hat, E1v, E2v),
+        geometry=geometry,  # None without the September cache
         channels=channels,
         beam=beam,
         n_integrations=len(ext["times"]),
         times=np.asarray(ext["times"], dtype=float),
-        theta_phi_alpha=(theta, phi, alpha),
     )

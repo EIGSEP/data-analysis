@@ -29,14 +29,16 @@ Every number and figure of the memo "Marjum 2026-07 vector E-field beam"
 
 From this directory, with eigsep_data's environment:
 
-    # once: inputs (~6 min; needs the pointing table and the joint-fit cache)
+    # once: inputs (~6 min). Pointing table v3, the one whose azimuth has the
+    # readings' sense (v5 and later have the opposite sign). VECTOR_BEAM_DATA is
+    # the directory of corr files; default: this repository's data/.
     cd ../bracketed_fill_check
-    POINTING_TABLE=.../pointing_table.parquet VECTOR_BEAM_CACHE=.../joint_fit_cache.npz \
+    POINTING_TABLE=.../pointing_table.parquet VECTOR_BEAM_DATA=.../data \
         PYTHONPATH=.. python dump_inputs.py ../memo_efield/inputs.npz
     cd ../memo_efield
     python compute_beams.py          # output/scores.json, beams_maps.npz (~10 min)
     python dwell_repeatability.py    # output/dwell_repeatability.json (~5 min)
-    VECTOR_BEAM_CACHE=... python count_auto_pixels.py   # output/auto_pixels.json
+    VECTOR_BEAM_DATA=... python count_auto_pixels.py   # output/auto_pixels.json
     python make_figures.py           # output/figures/*.pdf, output/values.tex
 
 `output/values.tex` is the memo's `values.tex`. Set `EFIELD_INPUTS` to use

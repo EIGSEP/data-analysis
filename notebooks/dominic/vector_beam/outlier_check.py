@@ -1,8 +1,8 @@
 import numpy as np, run_phase2 as R, pipeline, geometry_v0013
 from scipy.stats import spearmanr
 from eigsep_data.beam_mapping import vector_beam as vb
-inp = pipeline.load(); cache=np.load(pipeline.CACHE, allow_pickle=True)
-j = R.join_pointing(inp["times"], str(cache["data_dir"]))
+inp = pipeline.load()
+j = R.join_pointing(inp["times"], str(pipeline.DATA_DIR))
 ok = np.isfinite(j.az_deg.to_numpy())
 az, el = np.where(ok, j.az_deg, 0.0), np.where(ok, j.el_deg, 0.0)
 sel = ok & (j.quality=="ok").to_numpy(); idx=np.flatnonzero(sel); g_=np.zeros(len(j),bool); g_[idx]=R.reversal_glitches(el[idx]); sel&=~g_
