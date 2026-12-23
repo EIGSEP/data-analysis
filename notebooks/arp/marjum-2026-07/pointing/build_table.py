@@ -142,6 +142,13 @@ v7  adds ``el_fused_deg``, the elevation of the IMU's fused output (the
     (``fuse.wrap_straddle``); yaw does not enter ``el_fused_deg``, and
     ``el_fused_deg`` keeps the recorded value on flagged rows. ``quality``
     and every other column are unchanged.
+v8  reconstructs the fused roll and yaw on rows whose samples straddle
+    +/-180 deg, from the clean rows on either side
+    (``fuse.reconstruct_straddle``), and ``el_fused_deg`` uses that roll.
+    Flag bit 17 is now ``FUSED_WRAP_RECONSTRUCTED``; new flag bit 18
+    ``FUSED_WRAP_UNRESOLVED`` marks straddles the neighbours do not
+    constrain, which keep the recorded value (and NaN ``el_offset_deg`` for
+    a roll straddle). ``quality`` and every other column are unchanged.
 
 Run::
 
@@ -167,8 +174,8 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-VERSION = "v7"
-SCHEMA_VERSION = 7
+VERSION = "v8"
+SCHEMA_VERSION = 8
 # Sense of the derived azimuth relative to the motor and pot counts. The
 # physical azimuth is left-handed about the boresight (v5; memos 002, 003),
 # while eigsep_base.rotations.mount_rotation turns +az right-handedly, so the
@@ -409,23 +416,36 @@ def _powered(d):
     return (d["imu_el_status"] == "update") & np.isfinite(d["imu_el_accel_x"])
 
 
+def _unstraddled(d, angle):
+    """An imu_el fused angle with its wrap straddles reconstructed.
+
+    Returns ``(angle, sigma, straddle, unresolved)``: ``unresolved`` marks
+    the straddling rows ``fuse.reconstruct_straddle`` left as recorded.
+    """
+    x, powered = d[f"imu_el_{angle}"], _powered(d)
+    straddle = fuse.wrap_straddle(x, powered)
+    x, sigma = fuse.reconstruct_straddle(x, d["time"], powered, straddle)
+    return x, sigma, straddle, straddle & ~np.isfinite(sigma)
+
+
 def raster_el_offset(data_dir, index, cal):
     """The elevation offset on the 07-17 raster's rows (v7, fuse.el_offset).
 
-    Every row of ``fuse.RASTER_UTC`` with a sound clock whose roll does not
-    straddle +/-180 deg enters the fit. Loaded on its own, like the axle, so
-    k is the same whatever window the table is built over. Returns
+    Every row of ``fuse.RASTER_UTC`` with a sound clock enters the fit, but
+    for roll straddles that could not be reconstructed. Loaded on its own,
+    like the axle, so k is the same whatever window the table is built over.
+    Returns
     ``({(file, sample_idx): offset}, info)``.
     """
     r0, r1 = (_utc_ts(x) for x in fuse.RASTER_UTC)
     r = extract.load_window(data_dir, r0, r1, index=index)
-    straddle = fuse.wrap_straddle(r["imu_el_roll"], _powered(r))
+    roll, _, straddle, unresolved = _unstraddled(r, "roll")
     sel = (r["time"] >= r0) & (r["time"] <= r1)
     u = fuse.imu_unit(_accel(r)[sel], cal["accel_bias"])
     offset, info = fuse.el_offset(
-        fuse.el_fused(r["imu_el_pitch"][sel], r["imu_el_roll"][sel], cal["M"]),
+        fuse.el_fused(r["imu_el_pitch"][sel], roll[sel], cal["M"]),
         fuse.el_from_unit(u, cal["M"]), r["time"][sel],
-        use=~straddle[sel] & ~r["hdr_time_bad"][sel].astype(bool))
+        use=~unresolved[sel] & ~r["hdr_time_bad"][sel].astype(bool))
     keys = zip(r["file_name"][sel], r["sample_idx"][sel].astype(int))
     info = {"window_utc": list(fuse.RASTER_UTC),
             "n_window_rows": int(sel.sum()),
@@ -504,13 +524,21 @@ def build(data_dir, t_start, t_stop, campaign_dir, index=None):
     sigma_tilt = np.where(np.isfinite(tilt),
                           np.hypot(tilt_noise, fuse.IMU_TILT_AXIS_SIGMA), np.nan)
 
-    # v7: the fused elevation on every row, its wrap-straddle flag, and the
-    # elevation offset on the raster's rows (NaN elsewhere).
-    el_f = fuse.el_fused(d["imu_el_pitch"], d["imu_el_roll"], cal["M"])
-    powered = _powered(d)
-    straddle = {a: fuse.wrap_straddle(d[f"imu_el_{a}"], powered)
-                for a in ("roll", "yaw")}
-    flags[straddle["roll"] | straddle["yaw"]] |= fuse.FLAG_FUSED_WRAP_STRADDLE
+    # v7: the fused elevation on every row, from the roll reconstructed
+    # across +/-180 deg, the wrap flags, and the elevation offset on the
+    # raster's rows (NaN elsewhere).
+    fused_wrap = {}
+    for a in ("roll", "yaw"):
+        x, sigma, straddle, unresolved = _unstraddled(d, a)
+        flags[straddle & ~unresolved] |= fuse.FLAG_FUSED_WRAP_RECONSTRUCTED
+        flags[unresolved] |= fuse.FLAG_FUSED_WRAP_UNRESOLVED
+        fused_wrap[a] = {
+            "n_straddle": int(straddle.sum()),
+            "n_unresolved": int(unresolved.sum()),
+            "sway_rms_deg": (float(np.sqrt(np.nanmean(sigma ** 2)))
+                             if np.isfinite(sigma).any() else None)}
+        if a == "roll":
+            el_f = fuse.el_fused(d["imu_el_pitch"], x, cal["M"])
     by_key, offset_info = raster_el_offset(data_dir, index, cal)
     el_offset = np.array([by_key.get((f, int(i)), np.nan) for f, i in
                           zip(d["file_name"], d["sample_idx"])])
@@ -525,8 +553,8 @@ def build(data_dir, t_start, t_stop, campaign_dir, index=None):
         "fused_wrap_straddle": {"dev_deg": fuse.FUSED_WRAP_DEV_DEG,
                                 "ref_deg": fuse.FUSED_WRAP_REF_DEG,
                                 "window_rows": fuse.FUSED_WRAP_WINDOW,
-                                "n_roll": int(straddle["roll"].sum()),
-                                "n_yaw": int(straddle["yaw"].sum())},
+                                "max_span_s": fuse.FUSED_WRAP_MAX_SPAN_S,
+                                **fused_wrap},
         "n_el_fused": int(np.isfinite(el_f).sum()),
         "n_el_offset": int(np.isfinite(el_offset).sum()),
     }
@@ -678,7 +706,7 @@ def main():
         "version": VERSION,
         "schema_version": SCHEMA_VERSION,
         "generated_utc": generated,
-        "generated_by": ("Claude Code session for C. H. Bye (v6, v7); Claude Code session for Aaron (v5); "
+        "generated_by": ("Claude Code session for C. H. Bye (v6-v8); Claude Code session for Aaron (v5); "
                          "Claude Code sessions for C. H. Bye (v3, v4); Claude Code "
                          "session for Aaron (v2.0); pointing-analyst (v1.x)"),
         "generator": "data-analysis/notebooks/arp/marjum-2026-07/pointing/build_table.py",
@@ -781,9 +809,12 @@ def main():
             "term and sample-to-sample remainder about the accelerometer "
             "el, with the constant and the elevation-locked profile left "
             "out (el_fused_v7). The lag's cause (the fusion filter's delay "
-            "or the IMU records' timing) is not established; k is fitted. "
-            "FUSED_WRAP_STRADDLE marks rows whose recorded roll or yaw is a "
-            "linear mean across +/-180 deg; el_fused_deg keeps the recorded "
+            "or the IMU records' timing) is not established; k is fitted.",
+            "v8: FUSED_WRAP_RECONSTRUCTED marks rows whose recorded roll or yaw "
+            "was a linear mean across +/-180 deg, replaced by interpolation "
+            "between the clean rows on either side; el_fused_deg uses the "
+            "reconstructed roll. FUSED_WRAP_UNRESOLVED marks straddles the "
+            "neighbours do not constrain: el_fused_deg keeps the recorded "
             "value there and el_offset_deg is NaN on roll straddles.",
         ],
         "params": {

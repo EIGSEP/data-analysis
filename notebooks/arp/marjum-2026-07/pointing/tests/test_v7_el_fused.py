@@ -82,6 +82,71 @@ def test_wrap_straddle_ignores_real_crossings_and_other_angles():
     assert not fuse.wrap_straddle(x, valid).any()
 
 
+def _straddled_series(seed, n_samples=(2, 3, 5, 8), n=600):
+    """Integrations of n_samples samples of a roll swaying about +-180 deg.
+
+    Returns (t, linear means, circular means): the recorder's and the truth.
+    """
+    rng = np.random.default_rng(seed)
+    t = 0.537 * np.arange(n)
+    lin, circ = np.empty(n), np.empty(n)
+    for i in range(n):
+        ts = t[i] + 0.537 * (np.arange(k := rng.choice(n_samples)) + 0.5) / k
+        x = fuse.wrap180(179.6 + 0.8 * np.sin(2 * np.pi * ts / 11.1)
+                         + 0.05 * rng.standard_normal(k))
+        lin[i] = x.mean()
+        circ[i] = fuse.wrap180(180.0 + fuse.wrap180(x - 180.0).mean())
+    return t, lin, circ
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_reconstruct_gives_the_circular_mean_for_any_split(seed):
+    t, lin, circ = _straddled_series(seed)
+    valid = np.ones(t.size, bool)
+    # the true straddles: some samples on each side of the wrap
+    bad = np.abs(fuse.wrap180(lin - circ)) > 1.0
+    assert bad.sum() > 20 and np.ptp(np.abs(lin[bad])) > 60   # many splits
+    out, sigma = fuse.reconstruct_straddle(lin, t, valid, bad)
+    done = np.isfinite(sigma)
+    assert not np.any(done & ~bad) and done.sum() > 0.8 * bad.sum()
+    assert np.all((sigma[done] > 0) & (sigma[done] < 0.8))    # the sway
+    err = fuse.wrap180(out - circ)[done]
+    assert np.sqrt(np.mean(err ** 2)) < np.sqrt(np.mean(sigma[done] ** 2))
+    assert np.abs(err).max() < 0.8
+    # every other row, unresolved straddles included, is as recorded
+    assert out[~done].tobytes() == lin[~done].tobytes()
+
+
+def test_reconstruct_is_continuous_through_a_smooth_crossing():
+    t = 0.537 * np.arange(200)
+    true = 175.0 + 0.05 * np.arange(200)            # crosses at row 100
+    x = fuse.wrap180(true)
+    x[99:102] = [60.0, 0.0, -60.0]
+    valid = np.ones(t.size, bool)
+    bad = fuse.wrap_straddle(x, valid)
+    assert np.flatnonzero(bad).tolist() == [99, 100, 101]
+    out, sigma = fuse.reconstruct_straddle(x, t, valid, bad)
+    np.testing.assert_allclose(fuse.wrap180(np.diff(out)), 0.05, atol=1e-9)
+    np.testing.assert_allclose(sigma[bad], 0.05, atol=1e-9)
+    assert np.all((out >= -180) & (out < 180))
+
+
+def test_reconstruct_leaves_unconstrained_straddles():
+    t = 0.537 * np.arange(200)
+    x = np.full(200, -178.0)
+    bad = np.zeros(200, bool)
+    bad[[0, 199]] = True                            # no neighbour on one side
+    bad[50:56] = True                               # neighbours 3.8 s apart
+    bad[100] = True
+    x[bad] = 0.0
+    x[101] = -100.0                                 # neighbour far from +-180
+    bad[150] = True
+    t[151:] += 60.0                                 # a gap in the record
+    out, sigma = fuse.reconstruct_straddle(x, t, np.ones(200, bool), bad)
+    assert np.isnan(sigma).all()
+    np.testing.assert_array_equal(out, x)
+
+
 def _sweeps(k=-0.04, seed=4, n=6000):
     """el sweeping +-170 deg sinusoidally, d = c + k rate + L(el) + noise."""
     rng = np.random.default_rng(seed)

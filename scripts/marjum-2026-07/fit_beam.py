@@ -188,8 +188,8 @@ def load_data(teeth, concentration_min):
     # The mount rotation below is unchanged, so on v5 it is the left-handed model of v4's az.
     # v6 keeps v5's az_deg, recomputes el_deg on the +/-180 deg wrap rows, and adds the IMU's
     # axle tilt (tilt_deg, tilt_sigma_deg). v7 adds el_fused_deg and the raster's el_offset_deg,
-    # everything else the same. Fit on v5, v6 or v7 only.
-    assert point_prov['version'][:2] in ('v5', 'v6', 'v7'), point_prov['version']
+    # everything else the same; v8 corrects el_fused_deg across +/-180 deg. Fit on v5 to v8 only.
+    assert point_prov['version'][:2] in ('v5', 'v6', 'v7', 'v8'), point_prov['version']
     columns = ['t_utc_s', 'az_deg', 'el_deg', 'quality', 'az_fused_deg']
     columns += [c for c in ('tilt_deg', 'tilt_sigma_deg', 'el_offset_deg')
                 if c in pq.read_schema(POINT_TABLE).names]
