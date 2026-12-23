@@ -143,11 +143,13 @@ v7  adds ``el_fused_deg``, the elevation of the IMU's fused output (the
     ``el_fused_deg`` keeps the recorded value on flagged rows. ``quality``
     and every other column are unchanged.
 v8  reconstructs the fused roll and yaw on rows whose samples straddle
-    +/-180 deg, from the clean rows on either side
-    (``fuse.reconstruct_straddle``), and ``el_fused_deg`` uses that roll.
+    +/-180 deg, from the rows' own values: the mean of 2 or 3 records reads 0
+    or +/-60 deg plus the true offset from +/-180, and the neighbours only
+    confirm the branch (``fuse.reconstruct_straddle``). ``el_fused_deg`` uses
+    that roll.
     Flag bit 17 is now ``FUSED_WRAP_RECONSTRUCTED``; new flag bit 18
-    ``FUSED_WRAP_UNRESOLVED`` marks straddles the neighbours do not
-    constrain, which keep the recorded value (and NaN ``el_offset_deg`` for
+    ``FUSED_WRAP_UNRESOLVED`` marks straddles whose split or branch is not
+    clear, which keep the recorded value (and NaN ``el_offset_deg`` for
     a roll straddle). ``quality`` and every other column are unchanged.
 
 Run::
@@ -419,13 +421,21 @@ def _powered(d):
 def _unstraddled(d, angle):
     """An imu_el fused angle with its wrap straddles reconstructed.
 
-    Returns ``(angle, sigma, straddle, unresolved)``: ``unresolved`` marks
-    the straddling rows ``fuse.reconstruct_straddle`` left as recorded.
+    Returns ``(angle, straddle, unresolved, info)``: ``unresolved`` marks
+    the straddling rows ``fuse.reconstruct_straddle`` left as recorded, and
+    ``info`` has the counts and the rms difference from the neighbours'
+    interpolation.
     """
-    x, powered = d[f"imu_el_{angle}"], _powered(d)
-    straddle = fuse.wrap_straddle(x, powered)
-    x, sigma = fuse.reconstruct_straddle(x, d["time"], powered, straddle)
-    return x, sigma, straddle, straddle & ~np.isfinite(sigma)
+    args = d[f"imu_el_{angle}"], d["time"], _powered(d)
+    straddle = fuse.wrap_straddle(args[0], args[2])
+    x, done = fuse.reconstruct_straddle(*args, straddle)
+    diff = fuse.wrap180(x - fuse.interpolate_straddle(*args, straddle))[done]
+    diff = diff[np.isfinite(diff)]
+    return x, straddle, straddle & ~done, {
+        "n_straddle": int(straddle.sum()),
+        "n_unresolved": int((straddle & ~done).sum()),
+        "interpolation_rms_deg": (float(np.sqrt(np.mean(diff ** 2)))
+                                  if diff.size else None)}
 
 
 def raster_el_offset(data_dir, index, cal):
@@ -439,7 +449,7 @@ def raster_el_offset(data_dir, index, cal):
     """
     r0, r1 = (_utc_ts(x) for x in fuse.RASTER_UTC)
     r = extract.load_window(data_dir, r0, r1, index=index)
-    roll, _, straddle, unresolved = _unstraddled(r, "roll")
+    roll, straddle, unresolved, _ = _unstraddled(r, "roll")
     sel = (r["time"] >= r0) & (r["time"] <= r1)
     u = fuse.imu_unit(_accel(r)[sel], cal["accel_bias"])
     offset, info = fuse.el_offset(
@@ -529,14 +539,9 @@ def build(data_dir, t_start, t_stop, campaign_dir, index=None):
     # raster's rows (NaN elsewhere).
     fused_wrap = {}
     for a in ("roll", "yaw"):
-        x, sigma, straddle, unresolved = _unstraddled(d, a)
+        x, straddle, unresolved, fused_wrap[a] = _unstraddled(d, a)
         flags[straddle & ~unresolved] |= fuse.FLAG_FUSED_WRAP_RECONSTRUCTED
         flags[unresolved] |= fuse.FLAG_FUSED_WRAP_UNRESOLVED
-        fused_wrap[a] = {
-            "n_straddle": int(straddle.sum()),
-            "n_unresolved": int(unresolved.sum()),
-            "sway_rms_deg": (float(np.sqrt(np.nanmean(sigma ** 2)))
-                             if np.isfinite(sigma).any() else None)}
         if a == "roll":
             el_f = fuse.el_fused(d["imu_el_pitch"], x, cal["M"])
     by_key, offset_info = raster_el_offset(data_dir, index, cal)
@@ -553,6 +558,7 @@ def build(data_dir, t_start, t_stop, campaign_dir, index=None):
         "fused_wrap_straddle": {"dev_deg": fuse.FUSED_WRAP_DEV_DEG,
                                 "ref_deg": fuse.FUSED_WRAP_REF_DEG,
                                 "window_rows": fuse.FUSED_WRAP_WINDOW,
+                                "tol_deg": fuse.FUSED_WRAP_TOL_DEG,
                                 "max_span_s": fuse.FUSED_WRAP_MAX_SPAN_S,
                                 **fused_wrap},
         "n_el_fused": int(np.isfinite(el_f).sum()),
@@ -811,10 +817,11 @@ def main():
             "out (el_fused_v7). The lag's cause (the fusion filter's delay "
             "or the IMU records' timing) is not established; k is fitted.",
             "v8: FUSED_WRAP_RECONSTRUCTED marks rows whose recorded roll or yaw "
-            "was a linear mean across +/-180 deg, replaced by interpolation "
-            "between the clean rows on either side; el_fused_deg uses the "
-            "reconstructed roll. FUSED_WRAP_UNRESOLVED marks straddles the "
-            "neighbours do not constrain: el_fused_deg keeps the recorded "
+            "was a linear mean across +/-180 deg, replaced by the true "
+            "circular mean its own value implies (2 or 3 records per row; the "
+            "neighbours only confirm the branch); el_fused_deg uses the "
+            "reconstructed roll. FUSED_WRAP_UNRESOLVED marks straddles whose "
+            "split or branch is not clear: el_fused_deg keeps the recorded "
             "value there and el_offset_deg is NaN on roll straddles.",
         ],
         "params": {
