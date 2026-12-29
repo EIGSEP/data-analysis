@@ -89,7 +89,8 @@ FLAG_AZ_FUSED_FALLBACK = 1 << 13  # no commanded az (no motor / no anchor); v1 f
 FLAG_IMU_NOT_QUASI_STATIC = 1 << 14  # | |a|/g - 1 | > QUASI_STATIC_TOL: tilt and el not static
 FLAG_EL_WRAP_CORRECTED = 1 << 15  # v6 el_deg differs from the firmware mean by > EL_WRAP_FIX_DEG
 FLAG_EL_UNDEFINED_TILT = 1 << 16  # |tilt_deg| > EL_UNDEFINED_TILT_DEG: gravity near the axle
-FLAG_FUSED_WRAP_STRADDLE = 1 << 17  # fused roll or yaw is a linear mean across +/-180 (v7)
+FLAG_FUSED_WRAP_RECONSTRUCTED = 1 << 17  # fused roll/yaw reconstructed across +/-180 (linear-mean straddle)
+FLAG_FUSED_WRAP_UNRESOLVED = 1 << 18  # fused roll/yaw straddle not reconstructed: recorded value kept
 
 FLAG_NAMES = {
     FLAG_NO_METADATA: "NO_METADATA",
@@ -109,7 +110,8 @@ FLAG_NAMES = {
     FLAG_IMU_NOT_QUASI_STATIC: "IMU_NOT_QUASI_STATIC",
     FLAG_EL_WRAP_CORRECTED: "EL_WRAP_CORRECTED",
     FLAG_EL_UNDEFINED_TILT: "EL_UNDEFINED_TILT",
-    FLAG_FUSED_WRAP_STRADDLE: "FUSED_WRAP_STRADDLE",
+    FLAG_FUSED_WRAP_RECONSTRUCTED: "FUSED_WRAP_RECONSTRUCTED",
+    FLAG_FUSED_WRAP_UNRESOLVED: "FUSED_WRAP_UNRESOLVED",
 }
 
 # Commanded azimuth (v2). The az and el drives never run together and are
@@ -268,6 +270,18 @@ EL_OFFSET_JACKKNIFE_BLOCKS = 64   # contiguous blocks for k's error (~1 min)
 FUSED_WRAP_DEV_DEG = 85.0
 FUSED_WRAP_REF_DEG = 30.0
 FUSED_WRAP_WINDOW = 21
+# With k of the integration's n records on the far side of the wrap, the
+# linear mean is the true circular mean minus 360 k / n, exactly. The IMU
+# reports 2 or 3 records per integration here, so a straddling row reads
+# 0 deg (n = 2) or +/-60 deg (n = 3) plus the true angle's offset from
+# +/-180, and adding 180 or +/-120 deg gives the true mean from the row's own
+# value. The value must lie within FUSED_WRAP_TOL_DEG of 0 or +/-60: under
+# half the 24 deg from +/-60 to the next split, 2 of 5 records at +/-36.
+# The neighbours only confirm the branch: the clean rows on either side are
+# at most FUSED_WRAP_MAX_SPAN_S apart (no gap in the record) and at least one
+# is within FUSED_WRAP_REF_DEG of the result. Other rows stay as recorded.
+FUSED_WRAP_TOL_DEG = 10.0
+FUSED_WRAP_MAX_SPAN_S = 3.5
 # Accelerometer noise in tilt: from rows whose el moves < STATIC_EL_STEP_DEG
 # against both same-file neighbours (static), the robust scatter of the
 # row-to-row change of u . n, divided by sqrt(2).
@@ -427,6 +441,57 @@ def wrap_straddle(angle_deg, valid, window=FUSED_WRAP_WINDOW,
     dev = np.abs(wrap180(d - med))
     ref = wrap180(mean + med)
     out[idx] = (dev > dev_deg) & (np.abs(ref) > 180.0 - ref_deg)
+    return out
+
+
+def _straddle_runs(x, t, bad, max_span_s=FUSED_WRAP_MAX_SPAN_S):
+    """``(i0, i1)`` of each run of ``bad`` rows whose clean neighbours, rows
+    ``i0 - 1`` and ``i1``, exist and are at most ``max_span_s`` apart."""
+    return [(i0, i1) for i0, i1 in _runs(bad)
+            if i0 > 0 and i1 < x.size and t[i1] - t[i0 - 1] <= max_span_s]
+
+
+def reconstruct_straddle(angle_deg, t, valid, straddle,
+                         tol_deg=FUSED_WRAP_TOL_DEG,
+                         ref_deg=FUSED_WRAP_REF_DEG):
+    """The true circular mean of straddling rows, from their own values.
+
+    ``straddle`` is ``wrap_straddle``'s mask over the same ``valid`` rows;
+    the rule is in the wrap block above. Returns ``(angle, done)``: ``done``
+    marks the reconstructed rows, and every other row of ``angle`` is as
+    recorded.
+    """
+    out = np.array(angle_deg, float)
+    done = np.zeros(out.size, bool)
+    idx = np.flatnonzero(np.asarray(valid, bool) & np.isfinite(out))
+    x, ts = wrap180(out[idx]), np.asarray(t, float)[idx]
+    split = np.array([0.0, 60.0, -60.0])        # 1 of 2; 1 of 3; 2 of 3
+    near = split[np.abs(x[:, None] - split).argmin(axis=1)]
+    true = wrap180(x - near + 180.0)
+    for i0, i1 in _straddle_runs(x, ts, np.asarray(straddle, bool)[idx]):
+        for i in range(i0, i1):
+            off = np.abs(wrap180(true[i] - x[[i0 - 1, i1]])).min()
+            if abs(x[i] - near[i]) <= tol_deg and off <= ref_deg:
+                out[idx[i]], done[idx[i]] = true[i], True
+    return out, done
+
+
+def interpolate_straddle(angle_deg, t, valid, straddle):
+    """Check on ``reconstruct_straddle``: straddling rows interpolated in
+    time, across the wrap, between the clean rows on either side.
+
+    It does not use the rows' own values. NaN on every other row, and where
+    either neighbour is over FUSED_WRAP_REF_DEG from +/-180.
+    """
+    x = wrap180(np.asarray(angle_deg, float))
+    out = np.full(x.size, np.nan)
+    idx = np.flatnonzero(np.asarray(valid, bool) & np.isfinite(x))
+    x, ts = x[idx], np.asarray(t, float)[idx]
+    for i0, i1 in _straddle_runs(x, ts, np.asarray(straddle, bool)[idx]):
+        a, b = x[i0 - 1], x[i1]
+        if min(abs(a), abs(b)) >= 180.0 - FUSED_WRAP_REF_DEG:
+            frac = (ts[i0:i1] - ts[i0 - 1]) / (ts[i1] - ts[i0 - 1])
+            out[idx[i0:i1]] = wrap180(a + frac * wrap180(b - a))
     return out
 
 

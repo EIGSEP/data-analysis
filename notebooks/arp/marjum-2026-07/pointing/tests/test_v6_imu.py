@@ -368,7 +368,7 @@ def test_table_undefined_tilt_flag(table):
     assert info["n_el_undefined_tilt"] == _rows(tab, name).sum() == 60
 
 
-# -- v7: el_fused_deg, el_offset_deg, FUSED_WRAP_STRADDLE --------------------
+# -- v7: el_fused_deg, el_offset_deg, the fused wrap flags --------------------
 
 def _raster(tab):
     r0, r1 = (_ts(x) for x in fuse.RASTER_UTC)
@@ -401,6 +401,7 @@ def test_table_el_offset_is_the_lag_on_the_raster(table):
 
 def test_table_no_straddle_on_consistent_angles(table):
     tab, info, _ = table
-    assert not np.any(tab["flags"] & fuse.FLAG_FUSED_WRAP_STRADDLE)
+    assert not np.any(tab["flags"] & (fuse.FLAG_FUSED_WRAP_RECONSTRUCTED
+                                      | fuse.FLAG_FUSED_WRAP_UNRESOLVED))
     ws = info["el_fused"]["fused_wrap_straddle"]
-    assert ws["n_roll"] == ws["n_yaw"] == 0
+    assert ws["roll"]["n_straddle"] == ws["yaw"]["n_straddle"] == 0
